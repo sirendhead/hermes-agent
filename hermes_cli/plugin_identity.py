@@ -66,19 +66,46 @@ def plugin_listed(identity: frozenset[str], entries: Any) -> bool:
         isinstance(entry, str) and entry in identity for entry in entries)
 
 
+# Manifest file -> (utils.file_cache_version, name) of each native manifest this process parsed. Every selection
+# read walks every home's plugins dir, and each flat tree there makes _winners walk the whole bundled set:
+# re-parsing the same unchanged YAML once per home made each PM request O(homes x bundled manifests), and a
+# default-plugins pass (two requests per install, one install per home) quadratic in the profile count. A changed
+# file has a new version, so it is read again.
+_MANIFEST_NAMES: dict[Path, tuple[tuple, Optional[str]]] = {}
+_MANIFEST_NAMES_MAX = 4096
+
+
+def _native_manifest_name(manifest_file: Path, child: Path) -> Optional[str]:
+    """``name:`` of the native manifest *manifest_file* (default: *child*'s dir name), ``None`` when malformed."""
+    from pm.plugin_declarations import read_native_manifest
+    from utils import file_cache_version
+    try:
+        signature = file_cache_version(manifest_file)
+    except OSError as exc:
+        raise ValueError(f"could not read plugin manifest: {manifest_file}") from exc
+    cached = _MANIFEST_NAMES.get(manifest_file)
+    if cached is not None and cached[0] == signature:
+        return cached[1]
+    try:
+        name: Optional[str] = str(read_native_manifest(manifest_file).get("name", child.name))
+    except ValueError as exc:
+        if isinstance(exc.__cause__, OSError):
+            raise
+        name = None  # malformed: discovery warns and skips it
+    if len(_MANIFEST_NAMES) >= _MANIFEST_NAMES_MAX:
+        _MANIFEST_NAMES.clear()
+    _MANIFEST_NAMES[manifest_file] = (signature, name)
+    return name
+
+
 def _manifest_name(child: Path) -> Optional[str]:
     """The ``name:`` discovery gives the tree at *child* (``plugin.yaml``, else portable ``plugin.json``), ``""``
     when it has neither manifest, ``None`` when its manifest is not a plugin discovery loads. Raises
     ``ValueError`` on an unreadable tree."""
-    from pm.plugin_declarations import native_manifest_file, read_native_manifest
+    from pm.plugin_declarations import native_manifest_file
     manifest_file = native_manifest_file(child)
     if manifest_file is not None:
-        try:
-            return str(read_native_manifest(manifest_file).get("name", child.name))
-        except ValueError as exc:
-            if isinstance(exc.__cause__, OSError):
-                raise
-            return None  # malformed: discovery warns and skips it
+        return _native_manifest_name(manifest_file, child)
     portable = child / "plugin.json"
     try:
         if not (portable.exists() or portable.is_symlink()):
@@ -175,6 +202,43 @@ def registry_key(plugins_dir: Path, tree: Path) -> str:
     """The registry key discovery gives *tree* under *plugins_dir* (unique per loaded tree), ``""`` for a tree
     it does not load."""
     return next((key for key, (found, _name) in _winners(plugins_dir).items() if found == Path(tree)), "")
+
+
+def _same_dir(path: Path, tree: Path) -> bool:
+    """*path* is the directory *tree* (``os.path.samefile``: a case-insensitive filesystem's other spelling too)."""
+    try:
+        return path == tree or os.path.samefile(path, tree)
+    except OSError:
+        return False
+
+
+def path_tree(plugins_dir: Path, entry: str, trees: dict[Path, frozenset[str]], *,
+              installing: Optional[Path] = None) -> Optional[tuple[Path, frozenset[str]]]:
+    """``(tree, identity)`` of the dir in *plugins_dir* that *entry* selects by its path, for a dir discovery loads
+    no plugin from (a manifest-less tree, or the install in flight at that path; *trees* are the ones it does
+    load): the home's own ``<entry>`` first, then the dir of the catalog plugin a core-era key names
+    (``google_meet`` -> ``google-meet``). Each answers to the name of its path (:func:`plugin_identity`), so the
+    home's own ``<entry>`` beats the alias and is never turned off by the catalog plugin's names. ``None`` when
+    neither is there, or *entry* is not a relative path inside *plugins_dir*."""
+    from hermes_cli.left_core_migration import legacy_plugin_alias
+    if not entry.strip() or Path(entry).is_absolute() or ".." in Path(entry).parts:
+        return None
+    alias = legacy_plugin_alias(entry)
+    for relative in (entry, *([alias] if alias else [])):
+        candidate = Path(plugins_dir) / relative
+        if installing is not None and candidate.resolve() == Path(installing).resolve():
+            return candidate, plugin_identity(relative, entry if relative == entry else "")
+        if any(_same_dir(candidate, tree) for tree in trees):
+            continue  # a plugin discovery loads: it answers to its own names, not its path
+        try:
+            present = stat.S_ISDIR(candidate.stat().st_mode)
+        except FileNotFoundError:
+            present = False
+        except OSError as exc:
+            raise ValueError(f"could not inspect plugin directory: {candidate}") from exc
+        if present:
+            return candidate, plugin_identity(relative, entry if relative == entry else "")
+    return None
 
 
 def tree_identity(plugins_dir: Path, tree: Path, *, default: str = "") -> frozenset[str]:
