@@ -19,11 +19,14 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import requests
 
-from tools.registry import registry, tool_error
-from tools.xai_http import DEFAULT_XAI_BASE_URL, hermes_xai_user_agent, resolve_xai_http_credentials
+from tools.registry import tool_error
+from hermes_cli.auth_xai import resolve_xai_http_credentials
+from hermes_cli.version_info import hermes_user_agent
 
 logger = logging.getLogger(__name__)
 
+# The resolver always returns a base URL; this covers a credential dict without one.
+DEFAULT_XAI_OAUTH_BASE_URL = "https://api.x.ai/v1"
 DEFAULT_X_SEARCH_MODEL = "grok-4.5"
 DEFAULT_X_SEARCH_TIMEOUT_SECONDS = 180
 DEFAULT_X_SEARCH_RETRIES = 2
@@ -72,7 +75,7 @@ def _resolve_xai_bearer() -> tuple[str, str, str]:
             "No xAI credentials available. Run `hermes auth add xai-oauth` "
             "to sign in with your SuperGrok subscription, or set XAI_API_KEY."
         )
-    base_url = str(creds.get("base_url") or DEFAULT_XAI_BASE_URL).strip().rstrip("/")
+    base_url = str(creds.get("base_url") or DEFAULT_XAI_OAUTH_BASE_URL).strip().rstrip("/")
     return api_key, base_url, str(creds.get("provider") or "xai")
 
 
@@ -246,7 +249,7 @@ def x_search_tool(
             payload["reasoning"] = {"effort": reasoning_effort}
         headers = {
             "Authorization": f"Bearer {api_key}", "Content-Type": "application/json",
-            "User-Agent": hermes_xai_user_agent(),
+            "User-Agent": hermes_user_agent("Hermes-Agent"),
         }
         data = _post_with_retries(f"{base_url}/responses", headers, payload).json()
         citations = list(data.get("citations") or [])
@@ -333,10 +336,3 @@ def _handle_x_search(args, **kw):
         bool(args.get("enable_image_understanding", False)),
         bool(args.get("enable_video_understanding", False)),
     )
-
-
-registry.register(
-    name="x_search", toolset="x_search", schema=X_SEARCH_SCHEMA, handler=_handle_x_search,
-    check_fn=check_x_search_requirements, requires_env=["XAI_API_KEY"], emoji="🐦",
-    max_result_size_chars=100_000,
-)
