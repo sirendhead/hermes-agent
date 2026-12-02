@@ -1,4 +1,4 @@
-// health: allow FILE_LINES -- locale data: translated copy for the usage-window plan UI (allowance gauges, Large/Free tags, the limit card), one key per string
+// health: allow FILE_LINES -- locale data: translated copy for the usage-window plan UI (allowance gauges, multiplier/Free chips, the limit card), one key per string
 import { defineFieldCopy } from '@/app/settings/field-copy'
 
 import { defineLocale, type TranslationOverrides } from './define-locale'
@@ -2267,6 +2267,14 @@ export const frOverrides = {
       removeTerminalRunning: provider => `Exécution de la déconnexion ${provider} dans le terminal…`,
       removedTitle: 'Compte supprimé',
       removedMessage: provider => `${provider} a été supprimé.`,
+      revokeFailedTitle: 'Identifiants locaux supprimés — échec de la révocation distante',
+      revokeFailedMessage: provider => `La connexion locale à ${provider} a été supprimée, mais la révocation distante a échoué.`,
+      revokeFailedMessageWithUrl: (provider, url) => `La connexion locale à ${provider} a été supprimée, mais la révocation distante a échoué. Révoquez l'accès sur ${url}.`,
+      manageConnections: 'Gérer les applications connectées',
+      signOutLocal: 'Se déconnecter sur cet appareil',
+      disconnectAccount: 'Dissocier le compte',
+      signOutConfirm: 'Les autres appareils connectés à ce compte restent connectés.',
+      disconnectConfirm: 'Cela révoque l\'accès de Hermes auprès du fournisseur et supprime les identifiants de cet appareil.',
       failedRemove: provider => `Impossible de supprimer ${provider}`,
       noProviderKeys: 'Aucune clé API de fournisseur disponible.',
       searchKeys: 'Rechercher des fournisseurs…',
@@ -4544,10 +4552,13 @@ export const frOverrides = {
     limitThenWaitLarge: "grands modèles en pause d'ici là",
     percentUsed: (percent: string) => `${percent} utilisé`,
     resetsIn: (duration: string) => `réinitialisation dans ${duration}`,
-    usageLevels: { free: 'Gratuit', top_tier: 'Grand' },
+    usageFree: 'Gratuit',
+    usageBasis: (model: string) => `1× = prix de ${model}`,
+    usageMultiplierTip: (multiplier: string, model: string) =>
+      `Utilise environ ${multiplier}× plus de l'usage de votre forfait par requête que ${model}.`,
+    usageLessTip: (model: string) => `Utilise moins de l'usage de votre forfait par requête que ${model}.`,
     sectionRecommended: 'Recommandés',
-    sectionOther: 'Autres modèles',
-    largeFootnote: 'Les grands modèles comptent aussi dans votre limite mensuelle des grands modèles.'
+    sectionOther: 'Autres modèles'
   },
   modelVisibility: {
     title: 'Modèles',

@@ -1,4 +1,4 @@
-// health: allow FILE_LINES -- locale data: translated copy for the usage-window plan UI (allowance gauges, Large/Free tags, the limit card), one key per string
+// health: allow FILE_LINES -- locale data: translated copy for the usage-window plan UI (allowance gauges, multiplier/Free chips, the limit card), one key per string
 import { defineFieldCopy } from '@/app/settings/field-copy'
 
 import { defineLocale, type TranslationOverrides } from './define-locale'
@@ -2250,6 +2250,14 @@ export const esOverrides = {
       removeTerminalRunning: provider => `Ejecutando la desconexión de ${provider} en el terminal…`,
       removedTitle: 'Cuenta eliminada',
       removedMessage: provider => `Se eliminó ${provider}.`,
+      revokeFailedTitle: 'Credenciales locales eliminadas: falló la revocación remota',
+      revokeFailedMessage: provider => `Se eliminó el inicio de sesión local de ${provider}, pero falló la revocación remota.`,
+      revokeFailedMessageWithUrl: (provider, url) => `Se eliminó el inicio de sesión local de ${provider}, pero falló la revocación remota. Revoca el acceso en ${url}.`,
+      manageConnections: 'Gestionar aplicaciones conectadas',
+      signOutLocal: 'Cerrar sesión en este dispositivo',
+      disconnectAccount: 'Desconectar cuenta',
+      signOutConfirm: 'Los demás dispositivos con esta cuenta seguirán conectados.',
+      disconnectConfirm: 'Esto revoca el acceso de Hermes en el proveedor y elimina las credenciales de este dispositivo.',
       failedRemove: provider => `No se pudo eliminar ${provider}`,
       noProviderKeys: 'No hay claves API de proveedores disponibles.',
       searchKeys: 'Buscar proveedores…',
@@ -4520,10 +4528,13 @@ export const esOverrides = {
     limitThenWaitLarge: 'modelos grandes en pausa hasta entonces',
     percentUsed: (percent: string) => `${percent} usado`,
     resetsIn: (duration: string) => `se restablece en ${duration}`,
-    usageLevels: { free: 'Gratis', top_tier: 'Grande' },
+    usageFree: 'Gratis',
+    usageBasis: (model: string) => `1× = precio de ${model}`,
+    usageMultiplierTip: (multiplier: string, model: string) =>
+      `Usa unas ${multiplier}× veces el uso de tu plan por solicitud que ${model}.`,
+    usageLessTip: (model: string) => `Usa menos del uso de tu plan por solicitud que ${model}.`,
     sectionRecommended: 'Recomendados',
-    sectionOther: 'Otros modelos',
-    largeFootnote: 'Los modelos grandes también cuentan para tu límite mensual de modelos grandes.'
+    sectionOther: 'Otros modelos'
   },
   modelVisibility: {
     title: 'Modelos',
