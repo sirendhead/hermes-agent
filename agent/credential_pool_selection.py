@@ -243,7 +243,12 @@ class CredentialPoolSelectionMixin:
         from agent.credential_pool import PooledCredential
         from hermes_cli import auth as auth_mod
         rows = auth_mod._entry_ids(written)
+        read_fingerprints = getattr(self._persisted_token_pairs, "fingerprints", {})
         self._persisted_token_pairs = auth_mod._token_pairs_by_id(written)
+        for entry in self._entries:  # the store kept a peer's newer key: this pool still holds the one it read
+            if entry.id in read_fingerprints and entry.extra.get("secret_fingerprint") != (
+                    self._persisted_token_pairs.fingerprints.get(entry.id)):
+                self._persisted_token_pairs.fingerprints[entry.id] = read_fingerprints[entry.id]
         if self._store_seen is not None:
             self._store_seen = seen_in_store(written)
         for entry in self._entries:
@@ -461,6 +466,15 @@ def persisted_row(rows, entry_id: str) -> dict[str, Any]:
     return next((row for row in rows if isinstance(row, dict) and row.get("id") == entry_id), {})
 
 
+class TokenBases(dict):
+    """Row id -> token pair a pool last read from the store, plus ``fingerprints``: row id -> the borrowed-secret
+    fingerprint it read (those rows store no token), the version its next write is compared against."""
+
+    def __init__(self, pairs: dict[str, tuple[Any, Any]], fingerprints: dict[str, str]) -> None:
+        super().__init__(pairs)
+        self.fingerprints = fingerprints
+
+
 def seen_in_store(rows) -> dict[str, tuple]:
     """``_store_seen`` for the store *rows* a pool was loaded from or wrote."""
     return {row["id"]: _health(row) for row in rows if isinstance(row, dict) and row.get("id")}
@@ -484,6 +498,7 @@ def _reconciled(entry: PooledCredential, row: dict[str, Any], counters: bool, *,
         cooldowns = merged.get("model_cooldowns") or None
         if cooldowns != (entry.model_cooldowns or None):
             updates["model_cooldowns"] = cooldowns
+            updates["model_cooldown_kinds"] = merged.get("model_cooldown_kinds") or None
         cleared = _parse_absolute_timestamp(row.get("status_cleared_at"))
         if cleared and cleared > (entry.status_cleared_at or 0.0):
             updates["status_cleared_at"] = cleared
