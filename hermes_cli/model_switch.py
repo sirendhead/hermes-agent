@@ -1187,7 +1187,7 @@ def _apply_direct_alias_endpoint(st: _Switch, da: DirectAlias) -> None:
     if not alias_key and st.target_provider.strip().lower() == "ollama":
         ollama_cfg, ollama_cfg_base = _ollama_configured_base()
         if ollama_cfg_base and _same_ollama_native_root(st.base_url, ollama_cfg_base):
-            configured_key = _entry_configured_key(ollama_cfg, lambda n: os.environ.get(n, "").strip())
+            configured_key = _entry_configured_key(ollama_cfg, _scoped_key_env)
             if configured_key:
                 st.api_key = configured_key
         else:
@@ -1987,6 +1987,11 @@ def _scoped_key_env(name: str) -> str:
         if current_secret_scope() is not None or is_multiplex_active():
             return (get_secret(name, "") or "").strip()
         from agent.credential_pool import get_env_prefer_dotenv
-        return (get_env_prefer_dotenv(name) or "").strip()
+        value = (get_env_prefer_dotenv(name) or "").strip()
+        if "${" in value:  # a .env template: the value a load publishes, not the literal line
+            from hermes_cli.env_loader import resolve_home_dotenv
+            from hermes_constants import get_hermes_home
+            value = (resolve_home_dotenv(get_hermes_home()).get(name) or os.getenv(name, "")).strip()
+        return value
     except Exception:
         return ""

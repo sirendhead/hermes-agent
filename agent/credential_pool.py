@@ -1910,15 +1910,19 @@ class CredentialPool(CredentialPoolSelectionMixin, CredentialPoolAdminMixin, Cre
             else:
                 self._refresh_entry(entry, force=False)
 
-    def _reset_cleared_after(self, entry: PooledCredential) -> Optional[float]:
-        """Epoch of a ``hermes auth reset`` persisted by another process AFTER *entry*'s status, else None."""
+    def _reset_cleared_after(self, entry: PooledCredential) -> Optional[dict[str, Any]]:
+        """The health a ``hermes auth reset`` persisted by another process AFTER *entry*'s status left (its marker
+        and the model cooldowns it kept), else None. The two come as one: a marker adopted without them makes a
+        later reconcile read the reset as already seen and keep the model cooldowns it cleared (#148937)."""
         try:
             row = persisted_row(read_credential_pool(self.provider), entry.id)
             cleared = _parse_absolute_timestamp(row.get("status_cleared_at"))
         except Exception as exc:
             logger.debug("Pool entry %s: could not read reset marker: %s", entry.id, exc)
             return None
-        return cleared if cleared and cleared > (entry.last_status_at or 0.0) else None
+        if not cleared or cleared <= (entry.last_status_at or 0.0):
+            return None
+        return {"status_cleared_at": cleared, "model_cooldowns": row.get("model_cooldowns") or None}
 
     def _resync_stale_entry(self, entry: PooledCredential) -> PooledCredential:
         """Re-read an exhausted/DEAD singleton-seeded entry from its token authority.
@@ -1931,9 +1935,9 @@ class CredentialPool(CredentialPoolSelectionMixin, CredentialPoolAdminMixin, Cre
         """
         if entry.last_status not in {STATUS_EXHAUSTED, STATUS_DEAD}:
             return entry
-        cleared_at = self._reset_cleared_after(entry)
-        if cleared_at is not None:
-            return self._adopt(entry, persist=False, **_MARK_OK, status_cleared_at=cleared_at)
+        reset = self._reset_cleared_after(entry)
+        if reset is not None:
+            return self._adopt(entry, persist=False, **_MARK_OK, **reset)
         if entry.source != _RESYNC_SOURCE.get(self.provider):
             return entry
         if self.provider == "anthropic":
@@ -2038,18 +2042,6 @@ class CredentialPool(CredentialPoolSelectionMixin, CredentialPoolAdminMixin, Cre
         self._last_no_entries_log_at = now
         logger.info("credential pool %s: no available entries (all exhausted or empty)", self.provider)
 
-    def reclaim(self, credential_id: str, *, model: Optional[str] = None) -> Optional[PooledCredential]:
-        """Entry *credential_id* once its cooldown has lifted (cleared and token-refreshed the way
-        ``select`` would), else ``None``. Never bumps ``request_count`` or round-robin order: a
-        live session asking "may I go back?" every turn is not a request."""
-        with self._lock:
-            available, pending = self._available_entries(clear_expired=True, refresh=True, model=model)
-        if any(e.id == credential_id for e in pending):
-            self._refresh_pending_entries([e for e in pending if e.id == credential_id])
-            with self._lock:
-                available, _pending = self._available_entries(clear_expired=True, refresh=True, model=model)
-        return next((e for e in available if e.id == credential_id), None)
-
     # ---- rotation ----------------------------------------------------------
 
     def _identify_failed_entry(
@@ -2115,8 +2107,10 @@ class CredentialPool(CredentialPoolSelectionMixin, CredentialPoolAdminMixin, Cre
         if self._is_model_scoped_failure(status_code, model, failure_reason, error_context):
             # A generic Anthropic 429 (per-model rate limit) or a Codex account model
             # entitlement rejection: bench this model only, the credential stays
-            # available for its siblings.
-            self._cool_down_model(entry, model, error_context, failure_reason=failure_reason)
+            # available for its siblings. The store first: a reset run elsewhere must
+            # not come back with this pool's older cooldowns.
+            with self._store_synced():
+                self._cool_down_model(entry, model, error_context, failure_reason=failure_reason)
             logger.info("credential pool: %s unavailable for model %s; other models stay available", _label, model)
             self._current_id = None
             return frozenset(), model

@@ -435,10 +435,25 @@ class CredentialPoolSelectionMixin:
             available = _serving(self._available_entries(model=model)[0], endpoint_url)
             return next((e for e in available if current and e.id == current.id), next(iter(available), None))
 
+    def reclaim(self, credential_id: str, *, model: Optional[str] = None) -> Optional[PooledCredential]:
+        """Entry *credential_id* once its cooldown has lifted (cleared and token-refreshed the way ``select`` would), else
+        ``None``. Never bumps ``request_count`` or round-robin order: a live session asking "may I go back?" every turn is
+        not a request. Answered from rows brought in line with the store, like ``select``'s pick, so a login another
+        process removed (``hermes auth remove``) or benched since this pool loaded is never handed back."""
+        with self._lock:
+            pending = self._available_entries(clear_expired=True, refresh=True, model=model)[1]
+        if any(e.id == credential_id for e in pending):
+            self._refresh_pending_entries([e for e in pending if e.id == credential_id])
+        with self._lock, self._store_synced():
+            available = self._available_entries(clear_expired=True, refresh=True, model=model)[0]
+        return next((e for e in available if e.id == credential_id), None)
+
 
 
 def _health(row: dict[str, Any]) -> tuple:
-    return row.get("last_status"), row.get("last_status_at"), row.get("status_cleared_at")
+    cooldowns = row.get("model_cooldowns")  # a model-only 429 changes nothing else on the row
+    return (row.get("last_status"), row.get("last_status_at"), row.get("status_cleared_at"),
+            tuple(sorted(cooldowns.items())) if isinstance(cooldowns, dict) else None)
 
 
 def persisted_row(rows, entry_id: str) -> dict[str, Any]:
@@ -464,6 +479,14 @@ def _reconciled(entry: PooledCredential, row: dict[str, Any], counters: bool, *,
         status["last_status_at"] = _parse_absolute_timestamp(status["last_status_at"])
         if (status["last_status"], status["last_status_at"]) != (entry.last_status, entry.last_status_at):
             updates = status
+        # Model cooldowns are health too: another pool's model-only 429 benches the model here as well, and a
+        # `hermes auth reset` run elsewhere cleared this pool's (#148937), which a later write must not put back.
+        cooldowns = merged.get("model_cooldowns") or None
+        if cooldowns != (entry.model_cooldowns or None):
+            updates["model_cooldowns"] = cooldowns
+        cleared = _parse_absolute_timestamp(row.get("status_cleared_at"))
+        if cleared and cleared > (entry.status_cleared_at or 0.0):
+            updates["status_cleared_at"] = cleared
     if int(row.get("request_count") or 0) > entry.request_count:  # counts only grow: never write older ones back
         updates["request_count"] = int(row["request_count"])
     if counters:
