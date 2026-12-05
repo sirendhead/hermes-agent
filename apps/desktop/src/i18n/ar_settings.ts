@@ -122,6 +122,8 @@ export const arSettings = {
       mcp: 'MCP',
       archivedChats: 'المحادثات المؤرشفة',
       sessions: 'الجلسات',
+      usage: 'الاستخدام',
+      system: 'النظام',
       backup: 'النسخ الاحتياطي والنقل',
       backupOnly: 'النسخ الاحتياطي',
       about: 'حول',
@@ -212,6 +214,7 @@ export const arSettings = {
       failed: 'فشل',
       kinds: { bundled: 'مضمّنة', disk: 'على القرص', runtime: 'وقت التشغيل' },
       installModal: {
+        runInBackground: 'التشغيل في الخلفية',
         installUncertain:
           'توقف Hermes عن انتظار نتيجة التثبيت، لكن قد يستمر تثبيت المكوّن الإضافي. أغلق هذه النافذة وأعد فحص قائمة المكوّنات الإضافية قبل محاولة التثبيت مرة أخرى.',
         toolsConnected: n => `تم توصيل ${n} من الأدوات`,
@@ -871,6 +874,8 @@ export const arSettings = {
       moaAggregator: 'نموذج التجميع',
       moaAggregatorBilled: 'النموذج المنفّذ · تُحتسب عليه تكلفة التشغيل',
       moaReferenceHint: 'يقدّم المشورة مرة واحدة لكل رسالة افتراضياً',
+      moaNotConnected: 'غير متصل',
+      moaOpenProviders: 'فتح المزودين',
       setupProviderFallback: 'الموفّر',
       setUpProvider: name => `إعداد ${name}`,
       staleAuxBefore: (count, names) => `المهام المساعدة (${count}: ${names}) ما زالت تعمل لدى `,
