@@ -2,6 +2,7 @@ import { externalUrlTarget, LOCAL_CONNECTION_ID } from '@hermes/shared'
 
 import type { HermesApiRequest } from '@/global'
 import { BROWSER_BRIDGE_STUBS } from '@/lib/browser-bridge-stubs'
+import { createBrowserClientLogs } from '@/lib/browser-client-logs'
 import { createBrowserClipboardBridge } from '@/lib/browser-clipboard'
 import { createBrowserCloudBridge } from '@/lib/browser-cloud'
 import { createBrowserConnectionBridge } from '@/lib/browser-connection'
@@ -107,6 +108,7 @@ export function installBrowserDesktopBridge(): boolean {
 
   const objectUrls = new Set<string>()
   const previewUrls = new Set<string>()
+  const clientLogs = createBrowserClientLogs()
 
   window.addEventListener(
     'beforeunload',
@@ -153,6 +155,7 @@ export function installBrowserDesktopBridge(): boolean {
 
   const bridge: Window['hermesDesktop'] = {
     ...BROWSER_BRIDGE_STUBS,
+    ...clientLogs.bridge,
     cloud: createBrowserCloudBridge({ api, relays }),
     ...createBrowserClipboardBridge({ saveBuffer: uploads.saveImageBuffer }),
     ...createBrowserConnectionBridge({ api, bootstrap, relays }),
@@ -192,20 +195,41 @@ export function installBrowserDesktopBridge(): boolean {
       }
     },
     openSessionWindow: async (sessionId, opts) => {
-      // A window boots on this page's gateway, which does not hold another gateway's chats.
-      if (opts?.connectionId && opts.connectionId !== LOCAL_CONNECTION_ID) {
-        return {
-          error: shellCopy({
-            classic: 'A chat on another gateway opens in this tab, not in a new window.',
-            redesign: 'A chat on another machine opens in this tab, not in a new window.'
-          }),
-          ok: false
+      const target = sessionWindowTarget(window.location.href, sessionId, opts)
+
+      if (!target) {
+        return { error: 'invalid_session_id', ok: false }
+      }
+
+      const connectionId = opts?.connectionId?.trim() || ''
+
+      if (connectionId && connectionId !== LOCAL_CONNECTION_ID) {
+        if (!relays) {
+          return {
+            error: shellCopy({
+              classic: 'A chat on another gateway opens in this tab, not in a new window.',
+              redesign: 'A chat on another machine opens in this tab, not in a new window.'
+            }),
+            ok: false
+          }
+        }
+
+        // Check the cached registry synchronously first so a warm click keeps
+        // its user gesture before window.open; fall back to a read when cold.
+        if (!relays.gateway(connectionId)) {
+          try {
+            await relays.gateways()
+          } catch (error) {
+            return { error: error instanceof Error ? error.message : String(error), ok: false }
+          }
+        }
+
+        if (!relays.gateway(connectionId)) {
+          return { error: `No connection with id "${connectionId}"`, ok: false }
         }
       }
 
-      const target = sessionWindowTarget(window.location.href, sessionId, opts)
-
-      return target ? openWindow(target) : { error: 'invalid_session_id', ok: false }
+      return openWindow(target)
     },
     settings: createBrowserSettings({ basePath: () => browserFolderBasePath(activeConnectionId()), currentProfile }),
     requestMicrophoneAccess: async () => {
@@ -245,7 +269,13 @@ export function installBrowserDesktopBridge(): boolean {
         }
       }
     }),
-    ...createBrowserProfileBridge({ basePath: bootstrap.basePath, currentProfile, openWindow }),
+    ...createBrowserProfileBridge({
+      basePath: bootstrap.basePath,
+      bootstrap: activeBootstrap,
+      bootstrapFor: relays ? bootstrapFor : undefined,
+      currentProfile,
+      openWindow
+    }),
     uiPreferences: createBrowserUiPreferences(api),
     zoom: createBrowserZoom(bootstrap.basePath)
   }
