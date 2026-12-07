@@ -29,7 +29,7 @@ import { createBrowserZoom } from '@/lib/browser-zoom'
 import { shellCopy } from '@/lib/shell-copy'
 import { failDesktopBoot } from '@/store/boot'
 import { $connection } from '@/store/session'
-import { windowProfileOverride } from '@/store/windows'
+import { secondaryWindowOwnerRoute, windowProfileOverride } from '@/store/windows'
 
 import { resolveGatewayVersion } from '../../electron/gateway-version'
 import { isAllProfilesSessionListRequest, tagRegistrySessionResponse } from '../../electron/profile-session-routing'
@@ -104,7 +104,19 @@ export function installBrowserDesktopBridge(): boolean {
   // `local` gateway group.
   const rendererApi = async <T>(request: HermesApiRequest): Promise<T> => {
     if (relays && isAllProfilesSessionListRequest(request.method, request.path)) {
-      return fetchMergedBrowserSessions<T>(request, relays, bootstrapFor)
+      const pinnedSecondary = secondaryWindowOwnerRoute()
+      const pinnedRelayedId =
+        pinnedSecondary && pinnedSecondary.connectionId !== LOCAL_CONNECTION_ID ? pinnedSecondary.connectionId : null
+
+      // A relayed secondary pop-out tab is pinned to one remote gateway and must
+      // not fan session-list reads out to Hub or other saved gateways (HADESK-151),
+      // while still keeping the single-gateway legacy `/api/sessions` fallback.
+      return fetchMergedBrowserSessions<T>(
+        request,
+        relays,
+        bootstrapFor,
+        pinnedRelayedId ? { pinnedConnectionId: pinnedRelayedId } : undefined
+      )
     }
 
     const owner = request.connectionId || LOCAL_CONNECTION_ID
