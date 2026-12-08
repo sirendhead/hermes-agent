@@ -42,7 +42,9 @@ PATH_RULES: list[tuple[str, str, re.Pattern[str]]] = [
     (HIGH, "workflow-change", re.compile(r"^\.github/", re.I)),
     (HIGH, "python-startup-hook", re.compile(r"(\.pth|(^|/)(sitecustomize|usercustomize)\.py)$", re.I)),
     (MEDIUM, "build-or-install-hook", re.compile(r"(^|/)(setup\.py|setup\.cfg|pyproject\.toml|package\.json|Dockerfile[^/]*|Makefile|install\.(sh|ps1)|hermes_bootstrap\.py|\.gitattributes|\.gitmodules)$", re.I)),
-    (MEDIUM, "lockfile", re.compile(r"(^|/)(uv\.lock|package-lock\.json|pnpm-lock\.yaml|poetry\.lock|requirements[^/]*\.txt|flake\.lock)$", re.I)),
+    (MEDIUM, "lockfile", re.compile(r"(^|/)(uv\.lock|[^/]*package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|poetry\.lock|requirements[^/]*\.txt|flake\.lock)$", re.I)),
+    # `pm install` downloads and runs what pm/lock.json pins; no scanner understands it, so a human must.
+    (HIGH, "pm-download-pins", re.compile(r"^pm/lock\.json$")),
 ]
 
 BINARY_EXT = re.compile(r"\.(exe|dll|so|dylib|bin|pyc|whl|jar|node|msi|scr)$", re.I)
@@ -54,12 +56,43 @@ FIXTURE_PATHS = re.compile(r"^tests/(?!(.*/)?(conftest|__init__)\.py$)")
 SECURITY_FILES = re.compile(r"^(?!tests/)(approval/|.*(file_safety|url_safety|redact|sandbox)[^/]*\.py$)")
 OVERLAY = re.compile(r"^(\.github|color)(/|$)")
 OVERLAY_ANY_CASE = re.compile(r"^(\.github|color)(/|$)", re.I)
-NPM_LIFECYCLE = ("preinstall", "install", "postinstall", "prepare", "preprepare", "postprepare", "prepublish")
+NPM_LIFECYCLE = ("preinstall", "install", "postinstall", "prepare", "preprepare", "postprepare", "prepublish",
+                 "predependencies", "dependencies", "postdependencies")
+# Executable text that must decode reliably, or the gate fails.
+EXEC_TEXT_EXT = re.compile(r"\.(py|sh|bash|ps1|psm1|psd1|bat|cmd|vbs|js|mjs|cjs|ts|rb|pl)$", re.I)
+# Shell (\) and PowerShell (`) line continuations, blanked with same-length padding so match
+# offsets still point at the original text.
+CONTINUATION = re.compile(r"[\\`]\r?\n")
 GITLINK, SYMLINK = "160000", "120000"
 
 
 def git_bytes(*args: str) -> bytes:
     return subprocess.run(["git", *args], check=True, capture_output=True).stdout
+
+
+BOMS = (
+    (b"\xff\xfe\x00\x00", "utf-32-le"), (b"\x00\x00\xfe\xff", "utf-32-be"),
+    (b"\xef\xbb\xbf", "utf-8-sig"), (b"\xff\xfe", "utf-16-le"), (b"\xfe\xff", "utf-16-be"),
+)
+
+
+def decode(data: bytes) -> tuple[str, bool]:
+    for bom, enc in BOMS:
+        if data.startswith(bom):
+            try:
+                return data.decode(enc), True
+            except UnicodeDecodeError:
+                return data.decode(enc, "replace"), False
+    if b"\x00" not in data:
+        return data.decode("utf-8", "replace"), True
+    # BOM-less UTF-16 (NUL in every other byte), otherwise binary-like.
+    for enc, zeros in (("utf-16-le", data[1::2]), ("utf-16-be", data[0::2])):
+        if len(data) % 2 == 0 and zeros.count(0) > 0.9 * len(zeros):
+            try:
+                return data.decode(enc), True
+            except UnicodeDecodeError:
+                pass
+    return data.decode("utf-8", "replace"), False
 
 
 class Blobs:
@@ -68,9 +101,11 @@ class Blobs:
     def __init__(self) -> None:
         self.proc = subprocess.Popen(["git", "cat-file", "--batch"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
 
-    def text(self, sha: str) -> str:
+    def text(self, sha: str) -> tuple[str, bool]:
+        """(text, reliable). BOM-declared encodings are honoured; NUL-bearing data that is not
+        UTF-16 is reported as unreliable."""
         if not sha or set(sha) == {"0"}:
-            return ""
+            return "", True
         assert self.proc.stdin and self.proc.stdout
         self.proc.stdin.write(sha.encode() + b"\n")
         self.proc.stdin.flush()
@@ -81,7 +116,7 @@ class Blobs:
         data = self.proc.stdout.read(size)
         if len(data) != size or self.proc.stdout.read(1) != b"\n":
             raise SystemExit(f"short read for blob {sha}")
-        return data.decode("utf-8", "replace")
+        return decode(data)
 
     def close(self) -> None:
         assert self.proc.stdin
@@ -114,7 +149,8 @@ def npm_hook_changes(old_text: str, new_text: str) -> list[str]:
 def match_spans(text: str, rx: re.Pattern[str]) -> Counter[str]:
     """Whitespace-normalised full source lines covering each match of rx."""
     spans: Counter[str] = Counter()
-    for m in rx.finditer(text):
+    joined = CONTINUATION.sub(lambda c: " " * len(c.group(0)), text)
+    for m in rx.finditer(joined):
         start = text.rfind("\n", 0, m.start()) + 1
         end = text.find("\n", m.end())
         spans[" ".join(text[start:len(text) if end < 0 else end].split())] += 1
@@ -172,9 +208,11 @@ def main() -> int:
             if rx.search(path):
                 findings.append((sev, name, path))
 
-        new_text = blobs.text(new_sha)
+        new_text, reliable = blobs.text(new_sha)
+        if not reliable and EXEC_TEXT_EXT.search(path):
+            findings.append((HIGH, "undecodable-script", path))
         # A gitlink replaced by a file has no old blob: scan the new file in full.
-        old_text = blobs.text(old_sha) if status != "A" and old_mode not in (GITLINK, SYMLINK) else ""
+        old_text = blobs.text(old_sha)[0] if status != "A" and old_mode not in (GITLINK, SYMLINK) else ""
         fixture = bool(FIXTURE_PATHS.search(path))
         for sev, name, rx in LINE_RULES:
             # Matches are found on the whole blob (a call split across lines still matches) and

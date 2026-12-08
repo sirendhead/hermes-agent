@@ -267,7 +267,7 @@ jobs:
             git -C "$1" ls-files -z > "$2.all"
             python3 -I - "$2.all" > "$2.list" <<'PY'
           import re, sys
-          rx = re.compile(r"(^|/)(uv\.lock|poetry\.lock|[^/]*package-lock\.json|pnpm-lock\.yaml|yarn\.lock|requirements[^/]*\.txt|Cargo\.lock|go\.sum)$")
+          rx = re.compile(r"(^|/)(uv\.lock|poetry\.lock|[^/]*package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|yarn\.lock|requirements[^/]*\.txt|Cargo\.lock|go\.sum)$")
           for p in open(sys.argv[1], "rb").read().decode("utf-8", "surrogateescape").split("\0"):
               if p and rx.search(p):
                   if "\n" in p or "\r" in p:
@@ -283,7 +283,7 @@ jobs:
               # Non-standard names (e.g. nix/node-gyp-11-4-0-package-lock.json) need the parser named.
               case "$(basename "$f")" in
                 package-lock.json) args+=(-L "$f") ;;
-                *-package-lock.json) args+=(-L "package-lock.json:$f") ;;
+                *-package-lock.json|npm-shrinkwrap.json) args+=(-L "package-lock.json:$f") ;;
                 *) args+=(-L "$f") ;;
               esac
             done < "$out.list"
