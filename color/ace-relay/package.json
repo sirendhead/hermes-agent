@@ -7,7 +7,7 @@
   "engines": { "node": ">=22.21.0" },
   "scripts": {
     "start": "node src/main.mjs",
-    "test": "node --test "test/*.test.mjs""
+    "test": "node --test \"test/*.test.mjs\""
   },
   "license": "MIT"
 }
