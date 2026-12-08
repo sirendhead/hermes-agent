@@ -144,7 +144,7 @@ test('unknown frame types and binary data are ignored, not executed', async (t) 
 test('a wrong token gets 401 from /open and is retried slowly, never connected', async (t) => {
   const s = await setup(); t.after(() => s.done());
   const { loadConfig } = await import('../src/config.mjs'); const { createLogger } = await import('../src/log.mjs'); const { RelayClient } = await import('../src/relay.mjs');
-  const bad = loadConfig({ ACE_RELAY_TOKEN: 'xsck_' + 'f'.repeat(64), HERMES_API_KEY: HERMES_KEY, ACE_ENGINE_URL: s.engine.url, ACE_RELAY_DEV_LOOPBACK: '1' });
+  const bad = loadConfig({ ACE_RELAY_TOKEN: 'xsck_' + 'f'.repeat(64), HERMES_API_KEY: HERMES_KEY, ACE_ENGINE_URL: s.engine.url, ACE_RELAY_DEV_LOOPBACK: '1', ACE_ALLOWED_CHANNEL_IDS: 'chan1' });
   const lines = []; const c = new RelayClient({ cfg: bad, log: createLogger({ sink: (l) => lines.push(l), secrets: [bad.token] }), handler: async () => 'x' });
   c.start(); await s.engine.until(() => s.engine.state.badOpen >= 1); await c.stop(50);
   assert.ok(lines.some((l) => l.includes('open_failed')));
@@ -179,4 +179,23 @@ test('secrets, tickets and message bodies never appear in any log line', async (
     assert.ok(!all.includes(needle), `log leaked ${needle.slice(0, 8)}...`);
   }
   for (const l of s.lines) JSON.parse(l);
+});
+
+test('an envelope from a channel that is not allowlisted is acked, answered with a failed reply, and never reaches Hermes', async (t) => {
+  const s = await setup(); t.after(() => s.done());
+  s.engine.deliver(s.engine.envelope('r_other', 'hello', { channel: 'some-other-channel' }));
+  await s.engine.until(() => s.engine.state.replies.length === 1);
+  assert.equal(s.engine.state.acks.length, 1);
+  assert.equal(s.engine.state.replies[0].status, 'failed');
+  assert.match(s.engine.state.replies[0].text, /not enabled in this channel/);
+  assert.equal(s.hermes.calls.length, 0);
+});
+
+test('@file references in chat text are broken before they reach Hermes', async (t) => {
+  const s = await setup(); t.after(() => s.done());
+  s.engine.deliver(s.engine.envelope('r_ref', 'summarize @file:/opt/data/logs/agent.log please'));
+  await s.engine.until(() => s.engine.state.replies.length === 1);
+  const sent = s.hermes.calls[0].body.messages.at(-1).content;
+  assert.ok(!/@file:/.test(sent));
+  assert.ok(sent.includes('/opt/data/logs/agent.log'));
 });

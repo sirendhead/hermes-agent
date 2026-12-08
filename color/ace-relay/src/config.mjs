@@ -24,6 +24,8 @@ function url(name, value, { allowLoopbackHttp }) {
  *   ACE_ENGINE_URL    engine base URL (default: prod)
  *   HERMES_API_URL    Hermes api_server base URL, internal network only (default http://hermes:8642)
  *   HERMES_API_KEY    must equal the Hermes API_SERVER_KEY
+ *   ACE_ALLOWED_CHANNEL_IDS  REQUIRED. Comma-separated ACE channel ids this Hermes instance may serve, or * (explicit opt-in
+ *                     for every channel). Hermes memory is instance-wide, so one instance must serve ONE audience.
  */
 export function loadConfig(env = process.env) {
   const token = (env.ACE_RELAY_TOKEN ?? '').trim();
@@ -38,8 +40,12 @@ export function loadConfig(env = process.env) {
     if (!['http:', 'https:'].includes(u.protocol) || u.username || u.password || u.search || u.hash) throw new Error('HERMES_API_URL must be a plain http(s) URL');
     return u.origin + u.pathname.replace(/\/+$/, '');
   })();
+  const rawAllowed = (env.ACE_ALLOWED_CHANNEL_IDS ?? '').trim();
+  if (!rawAllowed) throw new Error('ACE_ALLOWED_CHANNEL_IDS is required (comma-separated channel ids, or * to allow every channel)');
+  const allowedChannels = rawAllowed === '*' ? null : new Set(rawAllowed.split(',').map((x) => x.trim()).filter(Boolean));
+  if (allowedChannels && !allowedChannels.size) throw new Error('ACE_ALLOWED_CHANNEL_IDS has no usable ids');
   return {
-    token, hermesKey, engineUrl, hermesUrl, devLoopback,
+    token, hermesKey, engineUrl, hermesUrl, devLoopback, allowedChannels,
     hermesModel: env.HERMES_MODEL || 'hermes-agent',
     hermesTimeoutMs: int(env, 'HERMES_TIMEOUT_MS', 240_000, 5_000, 1_500_000),
     maxConcurrent: int(env, 'RELAY_MAX_CONCURRENT', 3, 1, 10),

@@ -23,6 +23,15 @@ export function sessionIds(channelId, threadId) {
   };
 }
 
+/**
+ * Hermes expands "@file:", "@folder:", "@git:", "@url:", "@diff", "@staged" and plugin "@word:value" references in an
+ * inbound user message by reading local files before the model runs (agent/context_references.py REFERENCE_PATTERN).
+ * Chat text is untrusted, so break every such trigger with a zero-width space after the @. The model still reads the text.
+ */
+export function neutralizeReferences(text) {
+  return String(text).replace(/@(?=(?:diff|staged|file|folder|git|url)\b|[A-Za-z][A-Za-z0-9_-]*:)/g, '@\u200b');
+}
+
 export class HermesError extends Error {
   constructor(code) { super(code); this.name = 'HermesError'; this.code = code; }
 }
@@ -62,7 +71,7 @@ export async function askHermes(cfg, { text, sessionId, sessionKey, idempotencyK
       body: JSON.stringify({
         model: cfg.hermesModel,
         stream: false,
-        messages: [{ role: 'system', content: SYSTEM_PROMPT }, { role: 'user', content: text }],
+        messages: [{ role: 'system', content: SYSTEM_PROMPT }, { role: 'user', content: neutralizeReferences(text) }],
       }),
     });
   } catch (e) {

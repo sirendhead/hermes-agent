@@ -9,6 +9,8 @@
 # has no approval channel (config_defaults.py:1604-1606, :1625).
 
 # --- Model: the operator fills the placeholders. The key is read from HERMES_MODEL_API_KEY (env, via config_secret_refs.py).
+_config_version: 57                   # config_defaults.py:2663; matches the pinned commit so no migration tries to rewrite this read-only file
+
 model:
   provider: REPLACE_PROVIDER          # for an OpenAI-compatible gateway use: custom
   default: REPLACE_MODEL_NAME
@@ -16,14 +18,16 @@ model:
   api_key: ${HERMES_MODEL_API_KEY}
 
 # --- Tools: allowlist, not denylist (config_defaults.py:31 toolsets; tools/toolsets.py:973 _get_platform_tools)
-# Only web research, built-in memory and past-session recall. No terminal, file, code execution, browser, delegation,
-# cron, skills (skill_manage writes files), connectors or media tools.
-toolsets: [web, memory, session_search]
+# Only web research and built-in memory. No terminal, file, code execution, browser, delegation, cron, skills
+# (skill_manage writes files), connectors, media tools, and NO session_search: it reads transcripts of every session in the
+# profile (tools/session_search_tool.py:783,830), so a channel member could pull in another channel's or a DM's conversation.
+toolsets: [web, memory]
 platform_toolsets:
-  api_server: [web, memory, session_search]
+  api_server: [web, memory]
 agent:
   # Belt and braces: runs LAST in _get_platform_tools (tools/toolsets.py:1041) and overrides everything above. (config_defaults.py:267)
   disabled_toolsets:
+    - session_search
     - terminal
     - file
     - code_execution
@@ -47,9 +51,10 @@ agent:
     - stt
   max_turns: 12                       # config_defaults.py:67 (iteration budget per request)
 
-# --- Terminal backend: even if the terminal toolset were re-enabled by mistake, nothing runs on the host. (config_defaults.py:285-286)
+# --- Terminal backend: even if the terminal toolset were re-enabled by mistake, nothing runs on the host. (config_defaults.py:285-292)
 terminal:
   backend: local                      # kept 'local' only because the tool is disabled; the container has no secrets besides its own env
+  cwd: /tmp                           # the default workspace is HERMES_HOME (/opt/data); point it at the empty tmpfs instead
 
 # --- Approvals (config_defaults.py:1609-1650; mode :1620, unattended_mode :1625): never auto-approve, never wait for a human that cannot answer.
 approvals:
@@ -88,6 +93,9 @@ web:
   keyless_rescue: false               # config_defaults.py:393
 
 # --- Memory: built-in only (config_defaults.py:1259-1272). Writes are unattended, so no approval prompt.
+# MEMORY.md and USER.md live in ONE store per HERMES_HOME and are loaded into every later system prompt (tools/memory_tool.py:40,
+# memory_tool_store.py:257,308). They are NOT scoped per ACE channel. One instance therefore serves ONE audience: the relay refuses
+# channels that are not in ACE_ALLOWED_CHANNEL_IDS. To run without shared memory set memory_enabled and user_profile_enabled to false.
 memory:
   memory_enabled: true
   user_profile_enabled: true

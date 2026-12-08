@@ -7,6 +7,7 @@ const GENERIC_FAIL = {
   hermes_timeout: 'The research assistant took too long to answer. Please try again.',
   busy: 'The research assistant is busy right now. Please try again in a minute.',
   invalid: 'The research assistant could not read this request.',
+  channel: 'This assistant is not enabled in this channel.',
   default: 'The research assistant could not complete this request.',
 };
 
@@ -172,7 +173,7 @@ export class RelayClient {
       case 'envelope': this._onEnvelope(conn, m); return;
       case 'invalid_envelope':
         this._send(conn, ackFrame(m.envelopeId));
-        this._enqueue({ kind: 'invalid', ...m });
+        this._enqueue({ ...m, kind: 'invalid' });
         return;
       default: this.log.debug('frame_ignored', { why: m.reason });
     }
@@ -199,9 +200,15 @@ export class RelayClient {
     this._send(conn, ackFrame(m.envelopeId));
     if (this.seen.has(m.envelopeId)) { this.log.warn('envelope_duplicate', { envelope_id: m.envelopeId }); return; }
     this.seen.set(m.envelopeId, Date.now());
+    if (this.cfg.allowedChannels && !this.cfg.allowedChannels.has(m.channelId)) {
+      // Not an error in the adapter: the operator has not allowlisted this channel for this instance's shared memory.
+      this.log.warn('envelope_rejected', { envelope_id: m.envelopeId, channel_id: m.channelId, why: 'channel_not_allowed' });
+      this._enqueue({ ...m, kind: 'rejected' });
+      return;
+    }
     if (this.seen.size > 500) for (const k of [...this.seen.keys()].slice(0, 250)) this.seen.delete(k);
     this.log.info('envelope_acked', { envelope_id: m.envelopeId, text_chars: m.text.length });
-    this._enqueue({ kind: 'invoke', ...m });
+    this._enqueue({ ...m, kind: 'invoke' });
   }
 
   _enqueue(job) {
@@ -225,6 +232,7 @@ export class RelayClient {
   _track(p) { this.inflight.add(p); p.finally(() => this.inflight.delete(p)); }
 
   async _run(job) {
+    if (job.kind === 'rejected') { await this._reply(job.runId, 'failed', GENERIC_FAIL.channel); return; }
     if (job.kind === 'invalid') { await this._reply(job.runId, 'failed', GENERIC_FAIL.invalid); return; }
     const t0 = Date.now();
     const budget = job.expiresAtMs ? Math.max(5_000, Math.min(this.cfg.hermesTimeoutMs, job.expiresAtMs - t0 - 5_000)) : this.cfg.hermesTimeoutMs;

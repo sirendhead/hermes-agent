@@ -100,6 +100,11 @@ vault_exec ... node color/deploy/host/push-secrets.cjs hermes | ssh deploy@BOX s
 2. Copy the **`xsck_` connection token** shown once into Vault as label `ACE_RELAY_TOKEN`. Do **not** paste it into chat, a ticket or a file in the repo.
    It is stored hashed and is never shown again; if lost, use **Rotate connection token** (this drops the live sockets).
 3. Attach the bot to the pilot channel and open a DM with it (system admins only, because of `admin_only`).
+4. **Allowlist the channels.** Hermes' built-in memory is one store for the whole instance (not per channel), and it is loaded into later replies. So **one instance serves one audience**.
+   Create `color/deploy/.env` next to `compose.yaml` with `ACE_ALLOWED_CHANNEL_IDS=<id>,<id>` (compose refuses to start without it; `*` means every channel and is for a throwaway test only).
+   Only list channels whose members may all read what the others told the bot. Any other channel gets a polite refusal and nothing reaches Hermes. The first mention from a
+   new channel logs `envelope_rejected` with its `channel_id` (ids are not secrets); add it to the list and `docker compose up -d ace-relay`.
+   If you cannot accept shared memory, set `memory_enabled` and `user_profile_enabled` to `false` in `hermes/config.yaml`.
 
 ## 5. Start, stop, update
 
@@ -114,7 +119,7 @@ sudo docker compose down                # stop and remove containers; data stays
 ```
 
 Upgrade Hermes: change the commit in `compose.yaml` (`HERMES_COMMIT` default) through a PR that also records why, merge it, `git pull` on the box,
-`sudo docker compose build hermes-config && sudo docker compose up -d`. Never track a branch on this box.
+`sudo docker compose build hermes && sudo docker compose up -d`. Never track a branch on this box.
 
 ## 6. Revoke (any of these)
 
@@ -132,7 +137,7 @@ Upgrade Hermes: change the commit in `compose.yaml` (`HERMES_COMMIT` default) th
 - [ ] **DM:** ask a research question; one reply arrives in the same DM. Ask a follow-up in the same thread; Hermes answers with that thread's context.
 - [ ] **@mention** in the pilot channel: one threaded reply under the mention.
 - [ ] **Routine:** a scheduled task with a text prompt addressed to the bot runs once and posts its reply.
-- [ ] **Negative checks:** ask it to run a command or write a file; it declines (no such tool). A non-admin cannot attach it (`admin_only`).
+- [ ] **Negative checks:** ask it to run a command or write a file; it declines (no such tool). A non-admin cannot attach it (`admin_only`). A mention from a channel not in `ACE_ALLOWED_CHANNEL_IDS` gets the refusal. A message containing `@file:/opt/data/config.yaml` does not echo any file content.
 - [ ] **Egress:** the verify command in section 2 is refused; `docker compose logs egress-proxy` shows only the three allowed hosts.
 - [ ] **Revoke:** revoke in the console; readiness becomes `disabled`, the relay logs `open_failed` with 401 and retries slowly, and no new run reaches the box.
 
@@ -142,12 +147,13 @@ Upgrade Hermes: change the commit in `compose.yaml` (`HERMES_COMMIT` default) th
 - Reply text is cut to the engine limit (16,000 chars) and the frame to 64 KiB. Inbound frames over 64 KiB close the socket with 1009.
 - Reconnects with exponential backoff and full jitter; opens a second socket at 55 minutes and closes the old one, before the server's 60-minute refresh.
 - The token goes only in the `Authorization` header of the `/open` call to the configured engine host. The returned ticket URL must be `wss://` on that same host.
-- Inbound text is untrusted data: it is passed to Hermes as the user message and is never executed, templated or logged. Logs hold ids, counts, codes and durations.
+- Inbound text is untrusted data: it is passed to Hermes as the user message and is never executed, templated or logged. `@file:`, `@folder:`, `@git:`, `@url:`, `@diff`, `@staged` and `@word:value` triggers get a zero-width space after the `@`, so Hermes does not expand them into local file reads. Logs hold ids, counts, codes and durations.
 - Hermes session id = hash of the ACE channel id and thread root (one transcript per ACE thread); session key = hash of the channel id (Hermes' per-channel memory scope).
   In a 1:1 DM each new top-level message is a new ACE thread, so recall across separate DM messages comes from Hermes' built-in memory, not from the transcript.
 
 ## Troubleshooting
 
+- **hermes fails on the read-only `config.yaml` mount** (a write or chown error naming `/opt/data/config.yaml`). The file is mounted read-only so Hermes cannot rewrite its own policy. If your build insists on writing it, drop the `:ro`, and in its place `chmod 0444` the copy: `sudo install -m 0444 -o 10000 -g 10000 hermes/config.yaml /srv/color-hermes/data/config.yaml` (and remove that bind mount). Record the change in the PR.
 - **hermes will not start non-root (s6 / read-only fs error).** The image's supported non-root start is `user: 10000:10000` (its own `hermes` user) with a pre-owned
   data directory, as configured. If your build still needs root for s6, make the smallest change and re-test: remove `user:` and `no-new-privileges` from the `hermes`
   service, keep `cap_drop: [ALL]` and add back only `CHOWN, SETUID, SETGID, DAC_OVERRIDE, FOWNER`, keep `HERMES_UID/HERMES_GID`. For a "read-only file system" error

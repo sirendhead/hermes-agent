@@ -11,7 +11,7 @@ export async function setup(envOverrides = {}) {
   const lines = [];
   const cfg = loadConfig({
     ACE_RELAY_TOKEN: TOKEN, HERMES_API_KEY: HERMES_KEY, ACE_ENGINE_URL: engine.url, HERMES_API_URL: hermes.url,
-    ACE_RELAY_DEV_LOOPBACK: '1', RELAY_BACKOFF_BASE_MS: '20', RELAY_BACKOFF_MAX_MS: '100', LOG_LEVEL: 'debug', ...envOverrides,
+    ACE_RELAY_DEV_LOOPBACK: '1', ACE_ALLOWED_CHANNEL_IDS: 'chan1', RELAY_BACKOFF_BASE_MS: '20', RELAY_BACKOFF_MAX_MS: '100', LOG_LEVEL: 'debug', ...envOverrides,
   });
   const log = createLogger({ level: 'debug', sink: (l) => lines.push(l), secrets: [cfg.token, cfg.hermesKey] });
   const handler = (job, signal) => {

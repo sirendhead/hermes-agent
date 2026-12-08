@@ -2,7 +2,7 @@
 # Runs ONLY on the dedicated VPS. Never run this on a machine that holds secrets.
 #
 #   egress-proxy  the only container with a route out; allowlist = LLM host, search host, ACE engine host
-#   hermes        api_server platform only, internal network, no published ports, locked config
+#   hermes        api_server platform only (config.yaml mounted read-only), internal network, no published ports, locked config
 #   ace-relay     dials out to ACE (WSS), calls hermes over the internal network
 #
 # Secrets are NOT in this file or in the repo: /etc/color-hermes/{relay,hermes}.env (root:root 0600), see README.md.
@@ -32,29 +32,13 @@ services:
     cpus: 0.5
     pids_limit: 64
 
-  # One-shot: put the locked config in place on every start (resets any runtime drift).
-  hermes-config:
-    image: &hermes_image color-hermes/hermes-agent:pinned
+  hermes:
+    <<: *hardening
+    image: color-hermes/hermes-agent:pinned
     build:
       # Pinned to a full commit of the fork; bump it deliberately (README, "Upgrade Hermes").
       context: https://github.com/sirendhead/hermes-agent.git#${HERMES_COMMIT:-7db01daadef2d852a35d45dff6310b80062e9f78}
-    user: "10000:10000"
-    entrypoint: ["/bin/cp", "/opt/seed/config.yaml", "/opt/data/config.yaml"]
-    command: []
-    read_only: true
-    cap_drop: [ALL]
-    security_opt: ["no-new-privileges:true"]
-    volumes:
-      - ./hermes/config.yaml:/opt/seed/config.yaml:ro
-      - /srv/color-hermes/data:/opt/data
-    network_mode: none
-    restart: "no"
-
-  hermes:
-    <<: *hardening
-    image: *hermes_image
     depends_on:
-      hermes-config: { condition: service_completed_successfully }
       egress-proxy: { condition: service_started }
     # 10000 is the image's own `hermes` user, the one value the image accepts for a non-root start.
     # If s6 refuses to start non-root on your build, see README "Troubleshooting" for the documented fallback.
@@ -77,6 +61,9 @@ services:
       NO_PROXY: localhost,127.0.0.1,egress-proxy,ace-relay
     volumes:
       - /srv/color-hermes/data:/opt/data
+      # The locked policy file, read-only: Hermes cannot rewrite its own config. If startup fails with a read-only error on this
+      # file, see README Troubleshooting.
+      - ./hermes/config.yaml:/opt/data/config.yaml:ro
     tmpfs:
       - /tmp:size=256m,noexec,nosuid
       - /run:size=64m,exec,nosuid
@@ -102,6 +89,8 @@ services:
       - /etc/color-hermes/relay.env         # ACE_RELAY_TOKEN, HERMES_API_KEY (the same Vault label as API_SERVER_KEY)
     environment:
       ACE_ENGINE_URL: ${ACE_ENGINE_URL:-https://agent-chat-engine-prod.dongpt.workers.dev}
+      # REQUIRED. Channel ids this instance may serve (one audience: Hermes memory is shared). Set in compose's .env file next to this file.
+      ACE_ALLOWED_CHANNEL_IDS: ${ACE_ALLOWED_CHANNEL_IDS:?set ACE_ALLOWED_CHANNEL_IDS in color/deploy/.env (comma-separated ACE channel ids)}
       HERMES_API_URL: http://hermes:8642
       HERMES_MODEL: hermes-agent
       LOG_LEVEL: info
