@@ -56,6 +56,7 @@ services:
       API_SERVER_PORT: "8642"
       API_SERVER_MODEL_NAME: hermes-agent
       HERMES_DASHBOARD: "0"
+      HERMES_IGNORE_USER_CONFIG: "0"
       HTTPS_PROXY: http://egress-proxy:8888
       HTTP_PROXY: http://egress-proxy:8888
       NO_PROXY: localhost,127.0.0.1,egress-proxy,ace-relay
@@ -64,6 +65,8 @@ services:
       # The locked policy file, read-only: Hermes cannot rewrite its own config. If startup fails with a read-only error on this
       # file, see README Troubleshooting.
       - ./hermes/config.yaml:/opt/data/config.yaml:ro
+      # An empty read-only profile .env: a writable one could switch the locked config off (HERMES_IGNORE_USER_CONFIG, config_backend.py:177).
+      - ./hermes/profile.env:/opt/data/.env:ro
     tmpfs:
       - /tmp:size=256m,noexec,nosuid
       - /run:size=64m,exec,nosuid

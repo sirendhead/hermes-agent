@@ -48,6 +48,8 @@ Notes: the bot needs **no inbound port**: `ufw` stays deny-inbound, and compose 
 
 Put the repo on the box at `/opt/color-hermes` (a read-only clone is enough):
 `sudo git clone --branch color-hermes https://github.com/sirendhead/hermes-agent.git /opt/color-hermes`.
+Let the deploy user run only the secrets installer as root, without a password (it is root-owned in the root-owned clone):
+`echo 'deploy ALL=(root) NOPASSWD: /opt/color-hermes/color/deploy/host/install-secrets.sh' | sudo tee /etc/sudoers.d/color-hermes >/dev/null && sudo chmod 0440 /etc/sudoers.d/color-hermes && sudo visudo -cf /etc/sudoers.d/color-hermes`.
 Then create the data directory with the image's `hermes` UID: `sudo install -d -o 10000 -g 10000 -m 0700 /srv/color-hermes/data`.
 Install the hardened Docker daemon settings and restart: `sudo install -m 0644 /opt/color-hermes/color/deploy/host/daemon.json /etc/docker/daemon.json && sudo systemctl restart docker`.
 
@@ -73,6 +75,8 @@ proxy). Hermes itself is built from the commit pinned in `compose.yaml` (`HERMES
    container traffic to private or link-local ranges. Install it after Docker is up:
    `sudo install -D -m 0644 host/nftables-egress.nft /etc/nftables.d/color-hermes-egress.nft && sudo nft -f /etc/nftables.d/color-hermes-egress.nft`,
    and include it from `/etc/nftables.conf` with `nftables.service` ordered after `docker.service`.
+
+**Known limit (accepted for the pilot):** the proxy checks the CONNECT host name and then forwards encrypted bytes, so it cannot see the HTTP host inside the tunnel. A fully compromised container could therefore try to reach another site that shares the same CDN edge IPs as an allowed host. The allowlist still blocks everything else, the box holds no other data, and the bot has no tool that opens connections of its own. Closing this fully needs fixed-upstream gateways that terminate TLS per host; track it as a follow-up before widening the pilot.
 
 Because Hermes reaches only the provider hosts, use **one** keyed search provider for both search and extract (`web.backend` in the
 config) so the provider reads pages and Hermes never fetches arbitrary sites. A direct fetch of a random page is refused by design.
@@ -104,6 +108,7 @@ vault_exec ... node color/deploy/host/push-secrets.cjs hermes | ssh deploy@BOX s
    Create `color/deploy/.env` next to `compose.yaml` with `ACE_ALLOWED_CHANNEL_IDS=<id>,<id>` (compose refuses to start without it; `*` means every channel and is for a throwaway test only).
    Only list channels whose members may all read what the others told the bot. Any other channel gets a polite refusal and nothing reaches Hermes. The first mention from a
    new channel logs `envelope_rejected` with its `channel_id` (ids are not secrets); add it to the list and `docker compose up -d ace-relay`.
+   Never reuse a data directory across audiences: to reassign the bot to a different audience (or after any period when it served more channels), stop the stack and start from a fresh `/srv/color-hermes/data`, because `MEMORY.md` and `USER.md` persist there.
    If you cannot accept shared memory, set `memory_enabled` and `user_profile_enabled` to `false` in `hermes/config.yaml`.
 
 ## 5. Start, stop, update
@@ -127,7 +132,8 @@ Upgrade Hermes: change the commit in `compose.yaml` (`HERMES_COMMIT` default) th
 |---|---|
 | Stop the bot now | ACE Console, External bots, **Revoke** (clears the token hash and drops live sockets; `/open` answers 401 from then on). Then `docker compose down` on the box. |
 | Token leaked or box suspected | **Rotate connection token** in the console (the old token and live sockets die at once), store the new one in Vault as `ACE_RELAY_TOKEN`, re-run `push-secrets.cjs relay`, `docker compose up -d --force-recreate ace-relay`. |
-| Hermes or LLM key leaked | Rotate the Vault label at the provider, re-run `push-secrets.cjs hermes`, recreate `hermes`. |
+| LLM or search key leaked | Rotate the provider key, update its Vault label, re-run `push-secrets.cjs hermes`, `docker compose up -d --force-recreate hermes`. |
+| Shared Hermes API key (`HERMES_API_SERVER_KEY`) | Generate a new value in Vault, then re-run **both** `push-secrets.cjs relay` and `push-secrets.cjs hermes` and `docker compose up -d --force-recreate hermes ace-relay`. Updating only one side makes every relay request fail with 401. |
 | Box compromised | Revoke the bot, delete the VPS, rotate every label above. The box holds nothing else. |
 
 ## 7. Pilot checklist (operator)
@@ -153,7 +159,7 @@ Upgrade Hermes: change the commit in `compose.yaml` (`HERMES_COMMIT` default) th
 
 ## Troubleshooting
 
-- **hermes fails on the read-only `config.yaml` mount** (a write or chown error naming `/opt/data/config.yaml`). The file is mounted read-only so Hermes cannot rewrite its own policy. If your build insists on writing it, drop the `:ro`, and in its place `chmod 0444` the copy: `sudo install -m 0444 -o 10000 -g 10000 hermes/config.yaml /srv/color-hermes/data/config.yaml` (and remove that bind mount). Record the change in the PR.
+- **hermes fails on the read-only `config.yaml` or `.env` mount** (a write or chown error naming `/opt/data/config.yaml` or `/opt/data/.env`). Do **not** make either file writable by the Hermes user: that lets the runtime replace its own policy. Stop, keep the box offline, and report the exact error in the PR so the image or config can be fixed instead.
 - **hermes will not start non-root (s6 / read-only fs error).** The image's supported non-root start is `user: 10000:10000` (its own `hermes` user) with a pre-owned
   data directory, as configured. If your build still needs root for s6, make the smallest change and re-test: remove `user:` and `no-new-privileges` from the `hermes`
   service, keep `cap_drop: [ALL]` and add back only `CHOWN, SETUID, SETGID, DAC_OVERRIDE, FOWNER`, keep `HERMES_UID/HERMES_GID`. For a "read-only file system" error
