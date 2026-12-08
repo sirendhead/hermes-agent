@@ -1,0 +1,348 @@
+# Color: gated upstream sync for the hermes-agent fork.
+#
+# Replaces the old sync-upstream.yml, which merged NousResearch/Hermes-Agent@main into
+# color-hermes every 6 hours with no scan and pushed with a broad PAT.
+#
+# How this one works (see color/README.md):
+#   1. Pick an upstream STABLE GitHub Release (vX.Y.Z, not a prerelease) whose publish time,
+#      as recorded by GitHub, is at least 72 hours old. The publish time is set by GitHub, not
+#      by the upstream author. Manual dispatch may name a tag (it must have such a release).
+#   2. Build ONE snapshot commit on top of color-hermes: the upstream tree at that tag for every
+#      path EXCEPT the Color overlay (`.github/` and `color/`), which keeps Color's version. No
+#      upstream history and no upstream workflow file is pushed, so the App token needs no
+#      `workflows` permission. The overlay is then verified as git trees.
+#   3. Push `sync/upstream-<tag>` (never force) and open a PR into color-hermes.
+#   4. `scan` checks the snapshot WITHOUT running any of its code (IOC check from the trusted
+#      base commit, gitleaks, osv-scanner), with contents: read only.
+#   5. `report` (no checkout) publishes the `color/security-gate` status on the exact head SHA.
+#   6. A human merges. Nothing merges automatically.
+#
+# Setup (one time, operator): a GitHub App installed ONLY on this repo with Contents R/W,
+# Pull requests R/W, Metadata R, and NO Workflows permission. Store its Client ID in the repo
+# variable SYNC_APP_CLIENT_ID and its private key in the repo secret SYNC_APP_KEY.
+name: Color - gated upstream sync
+
+on:
+  schedule:
+    - cron: "17 3 * * 1" # weekly, Monday 03:17 UTC
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Upstream stable tag (vX.Y.Z) that has a published GitHub Release. Empty = newest one older than 72h."
+        required: false
+        default: ""
+
+permissions: {}
+
+concurrency:
+  group: color-sync-upstream
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: NousResearch/Hermes-Agent
+  SOAK_HOURS: "72"
+
+jobs:
+  snapshot:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      target: ${{ steps.resolve.outputs.target }}
+      branch: ${{ steps.build.outputs.branch }}
+      base_sha: ${{ steps.build.outputs.base_sha }}
+      head_sha: ${{ steps.build.outputs.head_sha }}
+      changed: ${{ steps.build.outputs.changed }}
+    steps:
+      - name: Mint a short-lived repo-only token
+        id: app
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.SYNC_APP_CLIENT_ID }}
+          private-key: ${{ secrets.SYNC_APP_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Checkout color-hermes
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: color-hermes
+          fetch-depth: 0
+          token: ${{ steps.app.outputs.token }}
+          persist-credentials: true
+
+      - name: Resolve the upstream target
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          stable='^v[0-9]{1,3}\.[0-9]{1,4}\.[0-9]{1,4}$'
+          # Stable, published, IMMUTABLE releases (the tag cannot move once published, so GitHub's
+          # own publish time dates the commit we fetch). The soak applies to manual input too.
+          gh api --paginate "repos/$UPSTREAM_REPO/releases?per_page=100" \
+            --jq '.[] | select(.draft == false and .prerelease == false and .immutable == true) | "\(.tag_name) \(.published_at)"' > "$RUNNER_TEMP/releases.txt"
+          now="$(date -u +%s)"; target=""
+          while read -r tag published; do
+            [[ "$tag" =~ $stable ]] || continue
+            [ -z "${INPUT_TAG:-}" ] || [ "$tag" = "$INPUT_TAG" ] || continue
+            age=$(( (now - $(date -u -d "$published" +%s)) / 3600 ))
+            [ "$age" -ge "$SOAK_HOURS" ] || continue
+            if [ -z "$target" ] || [ "$(printf '%s\n%s\n' "$target" "$tag" | sort -V | tail -1)" = "$tag" ]; then
+              target="$tag"
+            fi
+          done < "$RUNNER_TEMP/releases.txt"
+          [ -n "$target" ] || { echo "::error::no immutable stable upstream release older than ${SOAK_HOURS}h (input='${INPUT_TAG:-}')"; exit 1; }
+          git remote add upstream "https://github.com/$UPSTREAM_REPO.git"
+          git fetch --quiet --no-tags upstream "+refs/tags/$target:refs/upstream-tags/$target"
+          sha="$(git rev-parse "refs/upstream-tags/$target^{commit}")"
+          # The fetched tag must be the commit the release is bound to (immutability is checked above).
+          release_sha="$(gh api graphql -F owner="${UPSTREAM_REPO%/*}" -F name="${UPSTREAM_REPO#*/}" -F tag="$target" \
+            -f query='query($owner:String!,$name:String!,$tag:String!){repository(owner:$owner,name:$name){release(tagName:$tag){tagCommit{oid}}}}' \
+            --jq '.data.repository.release.tagCommit.oid // ""')"
+          if ! [[ "$release_sha" =~ ^[0-9a-f]{40}$ ]] || [ "$release_sha" != "$sha" ]; then
+            echo "::error::tag $target is $sha but the release is bound to '${release_sha}'"; exit 1
+          fi
+          # Never go backwards, never import divergent history. color/UPSTREAM is required.
+          last="$(head -1 color/UPSTREAM | tr -cd '0-9a-f')"
+          [[ "$last" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::color/UPSTREAM has no baseline commit"; exit 1; }
+          git fetch --quiet --no-tags upstream "$last"
+          if git merge-base --is-ancestor "$sha" "$last"; then echo "::notice::$target already imported"; sha=""
+          elif ! git merge-base --is-ancestor "$last" "$sha"; then echo "::error::$target ($sha) does not descend from the last import $last"; exit 1; fi
+          echo "target=$target" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "Upstream target: $target (${sha:-nothing to do})"
+
+      - name: Build and verify the snapshot commit
+        id: build
+        env:
+          TARGET: ${{ steps.resolve.outputs.target }}
+          TARGET_SHA: ${{ steps.resolve.outputs.sha }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TARGET_SHA" ]; then echo "changed=false" >> "$GITHUB_OUTPUT"; exit 0; fi
+          git config user.name "color-hermes-sync[bot]"
+          git config user.email "color-hermes-sync[bot]@users.noreply.github.com"
+          base="$(git rev-parse HEAD)"
+          # Reject case aliases of the overlay paths (they collide on case-insensitive checkouts).
+          # Top-level names only, NUL-separated, so no path quoting can hide one.
+          git ls-tree -z --name-only "$TARGET_SHA" | tr '\0' '\n' > "$RUNNER_TEMP/top.txt"
+          if grep -ixE '\.github|color' "$RUNNER_TEMP/top.txt" | grep -vxE '\.github|color' > "$RUNNER_TEMP/alias.txt"; then
+            echo "::error::upstream has case aliases of overlay paths"; cat "$RUNNER_TEMP/alias.txt"; exit 1
+          fi
+          export GIT_INDEX_FILE="$RUNNER_TEMP/sync.index"
+          git read-tree "$TARGET_SHA"
+          # Index-only removal of upstream's overlay entries (plumbing; never touches HEAD or disk).
+          git ls-files -z -- .github color | git update-index -z --force-remove --stdin
+          git ls-tree -r --full-tree "$base" -- .github color | git update-index --index-info
+          blob="$(printf '%s\n%s\n' "$TARGET_SHA" "$TARGET" | git hash-object -w --stdin)"
+          git update-index --add --cacheinfo "100644,$blob,color/UPSTREAM"
+          tree="$(git write-tree)"
+          unset GIT_INDEX_FILE
+          if [ "$tree" = "$(git rev-parse "$base^{tree}")" ]; then
+            echo "Already at $TARGET; nothing to do."; echo "changed=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          head="$(git commit-tree "$tree" -p "$base" -m "chore(sync): import upstream Hermes Agent $TARGET" -m "Upstream commit: $TARGET_SHA" -m "Snapshot import: every path except the Color overlay (.github/, color/) equals upstream at that commit.")"
+          # Verify the overlay as trees: .github identical to base; color/ differs only in UPSTREAM.
+          [ "$(git rev-parse "$head:.github")" = "$(git rev-parse "$base:.github")" ] || { echo "::error::.github changed"; exit 1; }
+          git diff --name-only --no-renames "$base" "$head" -- color > "$RUNNER_TEMP/color.txt"
+          [ "$(cat "$RUNNER_TEMP/color.txt")" = "color/UPSTREAM" ] || { echo "::error::color/ changed beyond UPSTREAM"; cat "$RUNNER_TEMP/color.txt"; exit 1; }
+          branch="sync/upstream-$TARGET"
+          # Never force: an existing branch for this tag is kept unless it already holds this exact tree.
+          if git ls-remote --exit-code origin "refs/heads/$branch" > "$RUNNER_TEMP/remote.txt"; then
+            remote_sha="$(cut -f1 "$RUNNER_TEMP/remote.txt")"
+            git fetch --quiet origin "$remote_sha"
+            # Exactly one parent (the base): a merge commit would hide its own changes from git log -p.
+            if [ "$(git rev-parse "$remote_sha^{tree}")" = "$tree" ] && [ "$(git show -s --format=%P "$remote_sha")" = "$base" ]; then head="$remote_sha"
+            else echo "::error::$branch exists with different content or an older base; close its PR and delete the branch to re-import"; exit 1; fi
+          else
+            git push origin "$head:refs/heads/$branch"
+          fi
+          {
+            echo "branch=$branch"; echo "base_sha=$base"; echo "head_sha=$head"; echo "changed=true"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Open or update the sync PR
+        if: steps.build.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          GH_REPO: ${{ github.repository }}
+          OWNER: ${{ github.repository_owner }}
+          BRANCH: ${{ steps.build.outputs.branch }}
+          TARGET: ${{ steps.resolve.outputs.target }}
+          TARGET_SHA: ${{ steps.resolve.outputs.sha }}
+          BASE: ${{ steps.build.outputs.base_sha }}
+          HEAD_SHA: ${{ steps.build.outputs.head_sha }}
+        run: |
+          set -euo pipefail
+          git diff --name-only --no-renames "$BASE" "$HEAD_SHA" > "$RUNNER_TEMP/changed.txt"
+          grep -E '(^|/)(pyproject\.toml|uv\.lock|setup\.py|setup\.cfg|package\.json|pnpm-lock\.yaml|pnpm-workspace\.yaml|package-lock\.json|Dockerfile[^/]*|flake\.(nix|lock))$|^scripts/install|^hermes_bootstrap\.py$|^tools/|^approval/|^hermes_cli/update|^plugins/|\.pth$' "$RUNNER_TEMP/changed.txt" > "$RUNNER_TEMP/risky.txt" || true
+          {
+            echo "Snapshot import of upstream **$TARGET** (\`$TARGET_SHA\`), head \`$HEAD_SHA\`."
+            echo
+            echo "Every path except the Color overlay (\`.github/\`, \`color/\`) now equals upstream at that commit."
+            echo "Upstream workflow changes are never imported."
+            echo
+            echo "**Merge only after** the \`color/security-gate\` status on \`$HEAD_SHA\` is green AND a human has read the high-risk paths below."
+            echo
+            echo "<details><summary>High-risk paths changed ($(wc -l < "$RUNNER_TEMP/risky.txt"))</summary>"
+            echo; echo '```'; head -300 "$RUNNER_TEMP/risky.txt"; echo '```'; echo "</details>"
+          } > "$RUNNER_TEMP/body.md"
+          # Only an open PR from THIS repo whose head is exactly our snapshot (a same-named branch in
+          # another fork must not match).
+          num="$(gh pr list --head "$BRANCH" --base color-hermes --state open --json number,headRepositoryOwner,headRefOid \
+            --jq '[.[] | select(.headRepositoryOwner.login == $ENV.OWNER and .headRefOid == $ENV.HEAD_SHA)][0].number // empty')"
+          if [ -n "$num" ]; then
+            gh pr edit "$num" --body-file "$RUNNER_TEMP/body.md"
+          else
+            gh pr create --base color-hermes --head "$BRANCH" --title "chore(sync): import upstream Hermes Agent $TARGET" --body-file "$RUNNER_TEMP/body.md"
+          fi
+
+  scan:
+    needs: snapshot
+    if: needs.snapshot.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      BASE: ${{ needs.snapshot.outputs.base_sha }}
+      HEAD_SHA: ${{ needs.snapshot.outputs.head_sha }}
+    steps:
+      - name: Checkout the exact snapshot SHA (never executed)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.snapshot.outputs.head_sha }}
+          fetch-depth: 2
+          persist-credentials: false
+          path: snapshot
+
+      - name: Verify the checkout is the snapshot
+        working-directory: snapshot
+        run: |
+          set -euo pipefail
+          [ "$(git rev-parse HEAD)" = "$HEAD_SHA" ] || { echo "::error::checkout is not $HEAD_SHA"; exit 1; }
+          [ "$(git show -s --format=%P HEAD)" = "$BASE" ] || { echo "::error::snapshot must have exactly one parent, $BASE"; exit 1; }
+
+      - name: Install pinned scanners (checksum-verified)
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/bin"
+          curl -fsSL -o "$RUNNER_TEMP/bin/osv-scanner" https://github.com/google/osv-scanner/releases/download/v2.7.1/osv-scanner_linux_amd64
+          echo "fb7dab19a8bd9bbe5c3189f09d4b7ee1820c9553a23bac202648a56efd2f6ee8  $RUNNER_TEMP/bin/osv-scanner" | sha256sum -c -
+          curl -fsSL -o "$RUNNER_TEMP/gitleaks.tgz" https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  $RUNNER_TEMP/gitleaks.tgz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/gitleaks.tgz" -C "$RUNNER_TEMP/bin" gitleaks
+          chmod +x "$RUNNER_TEMP/bin/"*
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      - name: Color IOC diff check (trusted copy from the base commit)
+        working-directory: snapshot
+        run: |
+          set -euo pipefail
+          git show "$BASE:color/ci/scan_sync_diff.py" > "$RUNNER_TEMP/scan_sync_diff.py"
+          python3 -I "$RUNNER_TEMP/scan_sync_diff.py" "$BASE" "$HEAD_SHA"
+
+      - name: Secret scan of the imported change (bare clone, trusted config only)
+        run: |
+          set -euo pipefail
+          # A bare clone has no working tree, so the import's .gitleaks.toml / .gitleaksignore
+          # cannot apply; inline gitleaks:allow comments are ignored too.
+          git clone --quiet --bare --no-local snapshot "$RUNNER_TEMP/scan.git"
+          : > "$RUNNER_TEMP/empty.gitleaksignore"
+          gitleaks git --no-banner --redact --ignore-gitleaks-allow \
+            --gitleaks-ignore-path "$RUNNER_TEMP/empty.gitleaksignore" \
+            --log-opts="$BASE..$HEAD_SHA" "$RUNNER_TEMP/scan.git"
+
+      - name: New known vulnerabilities in lockfiles (fails closed)
+        run: |
+          set -euo pipefail
+          : > "$RUNNER_TEMP/osv.toml"
+          git -C snapshot worktree add --detach "$RUNNER_TEMP/base" "$BASE" >/dev/null
+          # Enumerate the lockfiles from git (not from the filesystem walk) and pass each one with -L,
+          # with --all-packages so every scanned lockfile appears in the report. A lockfile missing
+          # from the report means extraction failed: the gate fails.
+          lockfiles() {
+            # git must succeed; filtering stays NUL-safe (a path containing a newline fails the gate).
+            git -C "$1" ls-files -z > "$2.all"
+            python3 -I - "$2.all" > "$2.list" <<'PY'
+          import re, sys
+          rx = re.compile(r"(^|/)(uv\.lock|poetry\.lock|[^/]*package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|yarn\.lock|requirements[^/]*\.txt|Cargo\.lock|go\.sum)$")
+          for p in open(sys.argv[1], "rb").read().decode("utf-8", "surrogateescape").split("\0"):
+              if p and rx.search(p):
+                  if "\n" in p or "\r" in p:
+                      sys.exit(f"lockfile path with a newline: {p!r}")
+                  print(p)
+          PY
+          }
+          scan() {
+            local dir="$1" out="$2" args=()
+            lockfiles "$dir" "$out"
+            if [ ! -s "$out.list" ]; then echo '{"results":[]}' > "$out"; return; fi
+            while IFS= read -r f; do
+              # Non-standard names (e.g. nix/node-gyp-11-4-0-package-lock.json) need the parser named.
+              case "$(basename "$f")" in
+                package-lock.json) args+=(-L "$f") ;;
+                *-package-lock.json|npm-shrinkwrap.json) args+=(-L "package-lock.json:$f") ;;
+                *) args+=(-L "$f") ;;
+              esac
+            done < "$out.list"
+            set +e
+            (cd "$dir" && osv-scanner scan source "${args[@]}" --all-packages --no-ignore --config "$RUNNER_TEMP/osv.toml" --format json) > "$out" 2> "$out.err"
+            rc=$?
+            set -e
+            # 0 = no vulnerabilities, 1 = vulnerabilities found. Anything else is a scanner failure.
+            if [ "$rc" -ne 0 ] && [ "$rc" -ne 1 ]; then echo "::error::osv-scanner failed on $dir (exit $rc)"; tail -20 "$out.err"; exit 1; fi
+          }
+          scan "$RUNNER_TEMP/base" "$RUNNER_TEMP/base.json"
+          scan "$PWD/snapshot" "$RUNNER_TEMP/head.json"
+          python3 -I - "$RUNNER_TEMP/base.json" "$RUNNER_TEMP/head.json" "$RUNNER_TEMP/base" "$PWD/snapshot" <<'PY'
+          import json, os, sys
+          def load(p, root):
+              d = json.load(open(p))  # invalid JSON fails the step
+              if not isinstance(d.get("results"), list):
+                  sys.exit(f"osv report {p} has no results list")
+              expected = {l for l in open(p + ".list").read().splitlines() if l} if os.path.exists(p + ".list") else set()
+              seen, out = set(), set()
+              for r in d["results"]:
+                  src = os.path.relpath(os.path.join(root, r.get("source", {}).get("path", "?")), root).replace(os.sep, "/")
+                  seen.add(src)
+                  for pkg in r.get("packages", []):
+                      p = pkg.get("package", {})
+                      for v in pkg.get("vulnerabilities", []):
+                          out.add(f'{src} {p.get("ecosystem","?")}/{p.get("name","?")}@{p.get("version","?")} {v.get("id")}')
+              missing = sorted(expected - seen)
+              if missing:
+                  sys.exit("osv-scanner did not report these lockfiles (extraction failed?): " + ", ".join(missing))
+              return expected, out
+          bl, base = load(sys.argv[1], sys.argv[3])
+          hl, head = load(sys.argv[2], sys.argv[4])
+          if bl and not hl:
+              sys.exit("the import has no lockfiles although the base had some: refusing")
+          new = sorted(head - base)
+          print(f"lockfiles scanned: base {len(bl)}, head {len(hl)}")
+          if new:
+              print("New known vulnerabilities introduced by this import:")
+              print("\n".join(new))
+              sys.exit(1)
+          print("No new known vulnerabilities.")
+          PY
+
+  report:
+    needs: [snapshot, scan]
+    if: always() && needs.snapshot.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      statuses: write
+    steps:
+      - name: Publish color/security-gate on the snapshot SHA (no checkout)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ needs.snapshot.outputs.head_sha }}
+          RESULT: ${{ needs.scan.result }}
+        run: |
+          set -euo pipefail
+          [[ "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::bad head sha"; exit 1; }
+          state=failure; [ "$RESULT" = "success" ] && state=success
+          gh api -X POST "repos/$GITHUB_REPOSITORY/statuses/$HEAD_SHA" -f state="$state" -f context=color/security-gate \
+            -f description="scan $RESULT" -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
