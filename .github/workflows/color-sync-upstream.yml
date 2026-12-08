@@ -1,0 +1,261 @@
+# Color: gated upstream sync for the hermes-agent fork.
+#
+# Replaces the old sync-upstream.yml, which merged NousResearch/Hermes-Agent@main into
+# color-hermes every 6 hours with no scan and pushed with a broad PAT. That let any upstream
+# workflow change land on our default branch and read our secrets.
+#
+# How this one works (see color/README.md):
+#   1. Resolve a STABLE upstream release tag (vX.Y.Z; default = newest one that is at least
+#      72 hours old), or the tag/SHA the operator passes by hand.
+#   2. Build ONE snapshot commit on top of color-hermes: the upstream tree at that tag for
+#      every path EXCEPT the Color overlay (`.github/**` and `color/**`), which keeps our
+#      version. No upstream commit history is pushed, and no upstream workflow file ever
+#      reaches this repo, so the sync token needs no `workflows` permission.
+#   3. Push it to `sync/upstream-<tag>` and open a PR into color-hermes.
+#   4. The `scan` job checks that commit WITHOUT running any of its code: secret scan, new
+#      known vulnerabilities in lockfiles, and the Color IOC diff check. It runs the trusted
+#      checker from color-hermes, never from the upstream snapshot.
+#   5. A human reviews and merges. Nothing merges automatically.
+#
+# Setup (one time, operator): a GitHub App installed ONLY on this repo with Contents R/W,
+# Pull requests R/W, Metadata R, and NO Workflows permission. Store its id in the repo
+# variable SYNC_APP_ID and its private key in the repo secret SYNC_APP_KEY.
+name: Color - gated upstream sync
+
+on:
+  schedule:
+    - cron: "17 3 * * 1" # weekly, Monday 03:17 UTC
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Upstream stable tag (vX.Y.Z) or full 40-hex commit SHA. Empty = newest stable tag older than 72h."
+        required: false
+        default: ""
+
+permissions: {}
+
+concurrency:
+  group: color-sync-upstream
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_URL: https://github.com/NousResearch/Hermes-Agent.git
+  OVERLAY_PATHS: ".github color"
+  SOAK_HOURS: "72"
+
+jobs:
+  snapshot:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      target: ${{ steps.resolve.outputs.target }}
+      target_sha: ${{ steps.resolve.outputs.sha }}
+      branch: ${{ steps.build.outputs.branch }}
+      base_sha: ${{ steps.build.outputs.base_sha }}
+      head_sha: ${{ steps.build.outputs.head_sha }}
+      changed: ${{ steps.build.outputs.changed }}
+    steps:
+      - name: Mint a short-lived repo-only token
+        id: app
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ vars.SYNC_APP_ID }}
+          private-key: ${{ secrets.SYNC_APP_KEY }}
+
+      - name: Checkout color-hermes
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: color-hermes
+          fetch-depth: 0
+          token: ${{ steps.app.outputs.token }}
+          persist-credentials: true
+
+      - name: Resolve the upstream target
+        id: resolve
+        env:
+          INPUT_REF: ${{ inputs.ref }}
+        run: |
+          set -euo pipefail
+          git remote add upstream "$UPSTREAM_URL"
+          git fetch --quiet --no-tags upstream '+refs/tags/v*:refs/upstream-tags/v*' '+refs/heads/main:refs/upstream/main'
+          stable='^v[0-9]{1,3}\.[0-9]+\.[0-9]+$'
+          if [ -n "${INPUT_REF:-}" ]; then
+            if [[ "$INPUT_REF" =~ $stable ]]; then
+              target="$INPUT_REF"; sha="$(git rev-parse "refs/upstream-tags/$INPUT_REF^{commit}")"
+            elif [[ "$INPUT_REF" =~ ^[0-9a-f]{40}$ ]]; then
+              git fetch --quiet --no-tags upstream "$INPUT_REF"
+              target="$INPUT_REF"; sha="$INPUT_REF"
+            else
+              echo "::error::ref must be a stable tag vX.Y.Z or a full 40-hex SHA"; exit 1
+            fi
+          else
+            # Newest stable tag whose commit is at least SOAK_HOURS old (manual dispatch with a ref skips the soak).
+            now="$(date +%s)"; target=""; sha=""
+            for t in $(git for-each-ref --format='%(refname:lstrip=2)' 'refs/upstream-tags/' | sed 's#^upstream-tags/##' | grep -E "$stable" | sort -rV); do
+              s="$(git rev-parse "refs/upstream-tags/$t^{commit}")"
+              ts="$(git show -s --format=%ct "$s")"
+              if [ $(( (now - ts) / 3600 )) -ge "$SOAK_HOURS" ]; then target="$t"; sha="$s"; break; fi
+            done
+            [ -n "$target" ] || { echo "::error::no stable upstream tag older than ${SOAK_HOURS}h"; exit 1; }
+          fi
+          # Never go backwards. color/UPSTREAM records the last imported upstream commit; before the
+          # first snapshot import, color-hermes still has upstream merge commits in its history.
+          last="$(cat color/UPSTREAM 2>/dev/null | head -1 | tr -cd '0-9a-f' || true)"
+          if [ -n "$last" ] && git cat-file -e "$last^{commit}" 2>/dev/null; then
+            if git merge-base --is-ancestor "$sha" "$last"; then echo "::notice::$target is already imported (last $last)"; sha=""; fi
+          elif git merge-base --is-ancestor "$sha" HEAD; then
+            echo "::notice::$target is already in color-hermes history"; sha=""
+          fi
+          echo "target=$target" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "Upstream target: $target ($sha)"
+
+      - name: Build the snapshot commit (overlay paths keep Color's version)
+        id: build
+        env:
+          TARGET: ${{ steps.resolve.outputs.target }}
+          TARGET_SHA: ${{ steps.resolve.outputs.sha }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TARGET_SHA" ]; then echo "changed=false" >> "$GITHUB_OUTPUT"; exit 0; fi
+          git config user.name "color-hermes-sync[bot]"
+          git config user.email "color-hermes-sync[bot]@users.noreply.github.com"
+          base="$(git rev-parse HEAD)"
+          export GIT_INDEX_FILE="$RUNNER_TEMP/sync.index"
+          git read-tree "$TARGET_SHA"
+          # Drop upstream's copy of every overlay path, then put Color's back.
+          for p in $OVERLAY_PATHS; do git rm -r -q --cached --ignore-unmatch -- "$p"; done
+          git ls-tree -r --full-tree "$base" -- $OVERLAY_PATHS | git update-index --index-info
+          # Record what was imported (color/ is Color's own path; this is the only overlay file the sync writes).
+          blob="$(printf '%s\n%s\n' "$TARGET_SHA" "$TARGET" | git hash-object -w --stdin)"
+          git update-index --add --cacheinfo "100644,$blob,color/UPSTREAM"
+          tree="$(git write-tree)"
+          unset GIT_INDEX_FILE
+          if [ "$tree" = "$(git rev-parse "$base^{tree}")" ]; then
+            echo "Already at $TARGET; nothing to do."
+            echo "changed=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          head="$(git commit-tree "$tree" -p "$base" -m "chore(sync): import upstream Hermes Agent $TARGET" -m "Upstream commit: $TARGET_SHA" -m "Snapshot import: every path except the Color overlay (.github/, color/) equals upstream at that commit.")"
+          branch="sync/upstream-$(printf '%s' "$TARGET" | tr -c 'A-Za-z0-9._-' '-' | cut -c1-60)"
+          # The diff of this commit never touches .github/workflows, so a token without the
+          # `workflows` permission can push it. Fail loudly if that ever changes.
+          if git diff --name-only "$base" "$head" | grep -q '^\.github/'; then echo "::error::overlay leak into .github"; exit 1; fi
+          git push --force origin "$head:refs/heads/$branch"
+          {
+            echo "branch=$branch"; echo "base_sha=$base"; echo "head_sha=$head"; echo "changed=true"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Open or update the sync PR
+        if: steps.build.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          BRANCH: ${{ steps.build.outputs.branch }}
+          TARGET: ${{ steps.resolve.outputs.target }}
+          TARGET_SHA: ${{ steps.resolve.outputs.sha }}
+          BASE: ${{ steps.build.outputs.base_sha }}
+          HEAD_SHA: ${{ steps.build.outputs.head_sha }}
+        run: |
+          set -euo pipefail
+          risky="$(git diff --name-only "$BASE" "$HEAD_SHA" | grep -E '(^|/)(pyproject\.toml|uv\.lock|setup\.py|setup\.cfg|package\.json|pnpm-lock\.yaml|pnpm-workspace\.yaml|package-lock\.json|Dockerfile[^/]*|flake\.(nix|lock))$|^pm/|^scripts/install|^hermes_bootstrap\.py$|^tools/|^approval/|^hermes_cli/update|^plugins/|\.pth$' | head -200 || true)"
+          {
+            echo "Snapshot import of upstream **$TARGET** (\`$TARGET_SHA\`)."
+            echo
+            echo "Every path except the Color overlay (\`.github/\`, \`color/\`) now equals upstream at that commit."
+            echo "Upstream workflow changes are never imported; review them by hand if you want any."
+            echo
+            echo "**Merge only after** the \`color/security-gate\` check is green AND a human has read the high-risk paths below."
+            echo
+            echo "<details><summary>High-risk paths changed ($(printf '%s' "$risky" | grep -c . || true))</summary>"
+            echo; echo '```'; printf '%s\n' "$risky"; echo '```'; echo "</details>"
+          } > "$RUNNER_TEMP/body.md"
+          if gh pr view "$BRANCH" --json number >/dev/null 2>&1; then
+            gh pr edit "$BRANCH" --body-file "$RUNNER_TEMP/body.md"
+          else
+            gh pr create --base color-hermes --head "$BRANCH" --title "chore(sync): import upstream Hermes Agent $TARGET" --body-file "$RUNNER_TEMP/body.md"
+          fi
+
+  scan:
+    needs: snapshot
+    if: needs.snapshot.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      statuses: write
+    env:
+      BASE: ${{ needs.snapshot.outputs.base_sha }}
+      HEAD_SHA: ${{ needs.snapshot.outputs.head_sha }}
+    steps:
+      - name: Checkout the snapshot (never executed)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.snapshot.outputs.branch }}
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Mark the gate pending
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api -X POST "repos/$GITHUB_REPOSITORY/statuses/$HEAD_SHA" -f state=pending -f context=color/security-gate \
+            -f description="scanning" -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+
+      - name: Install pinned scanners (checksum-verified)
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/bin"
+          curl -fsSL -o "$RUNNER_TEMP/bin/osv-scanner" https://github.com/google/osv-scanner/releases/download/v2.7.1/osv-scanner_linux_amd64
+          echo "fb7dab19a8bd9bbe5c3189f09d4b7ee1820c9553a23bac202648a56efd2f6ee8  $RUNNER_TEMP/bin/osv-scanner" | sha256sum -c -
+          curl -fsSL -o "$RUNNER_TEMP/gitleaks.tgz" https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  $RUNNER_TEMP/gitleaks.tgz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/gitleaks.tgz" -C "$RUNNER_TEMP/bin" gitleaks
+          chmod +x "$RUNNER_TEMP/bin/"*
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      - name: Color IOC diff check (trusted copy from color-hermes)
+        run: |
+          set -euo pipefail
+          # The checker comes from the BASE commit (color-hermes), not from the snapshot under review.
+          git show "$BASE:color/ci/scan_sync_diff.py" > "$RUNNER_TEMP/scan_sync_diff.py"
+          python3 -I "$RUNNER_TEMP/scan_sync_diff.py" "$BASE" "$HEAD_SHA"
+
+      - name: Secret scan of the imported change
+        run: gitleaks git --no-banner --redact --log-opts="$BASE..$HEAD_SHA" .
+
+      - name: New known vulnerabilities in lockfiles
+        run: |
+          set -euo pipefail
+          scan() { osv-scanner scan source --recursive --format json "$1" > "$2" 2>/dev/null || true; }
+          git worktree add --detach "$RUNNER_TEMP/base" "$BASE" >/dev/null 2>&1 || git fetch --depth=1 origin "$BASE"
+          [ -d "$RUNNER_TEMP/base" ] || git worktree add --detach "$RUNNER_TEMP/base" "$BASE"
+          scan "$RUNNER_TEMP/base" "$RUNNER_TEMP/base.json"
+          scan . "$RUNNER_TEMP/head.json"
+          python3 -I - "$RUNNER_TEMP/base.json" "$RUNNER_TEMP/head.json" <<'PY'
+          import json, sys
+          def ids(p):
+              try: d = json.load(open(p))
+              except Exception: return set()
+              out = set()
+              for r in d.get("results", []):
+                  for pkg in r.get("packages", []):
+                      name = pkg.get("package", {}).get("name", "?")
+                      for v in pkg.get("vulnerabilities", []):
+                          out.add(f'{name}:{v.get("id")}')
+              return out
+          new = sorted(ids(sys.argv[2]) - ids(sys.argv[1]))
+          if new:
+              print("New known vulnerabilities introduced by this import:")
+              print("\n".join(new))
+              sys.exit(1)
+          print("No new known vulnerabilities.")
+          PY
+
+      - name: Report the gate result
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RESULT: ${{ job.status }}
+        run: |
+          state=$([ "$RESULT" = "success" ] && echo success || echo failure)
+          gh api -X POST "repos/$GITHUB_REPOSITORY/statuses/$HEAD_SHA" -f state="$state" -f context=color/security-gate \
+            -f description="$RESULT" -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
