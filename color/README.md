@@ -14,9 +14,12 @@ Only two paths. They are never imported from upstream:
   `scripts/ci/classify_changes.py`), and the sync opens pull requests, so they must not exist here.
   Do not add them back.
 - `color/`: this README, `ci/scan_sync_diff.py` (the IOC check) and `UPSTREAM` (the last imported
-  upstream commit and tag, written by the sync).
+  upstream commit and tag, written by the sync). Its first value is the baseline: the last
+  upstream `main` commit the old auto-merge brought in (2026-12-07). Every import must descend
+  from the commit recorded there.
 
-Every other path equals upstream at the commit named in `color/UPSTREAM`. Do not edit upstream
+After the first gated import, every other path equals upstream at the commit named in
+`color/UPSTREAM`. Do not edit upstream
 files here. A Color change that must touch upstream code goes in a separate branch and is
 written down in this README.
 
@@ -24,8 +27,10 @@ written down in this README.
 
 `.github/workflows/color-sync-upstream.yml` runs weekly (and on manual dispatch):
 
-1. It picks the newest **stable** upstream GitHub Release (`vX.Y.Z`, not a prerelease) whose
-   publish time, recorded by GitHub, is at least **72 hours old**. Canary releases and `main` are
+1. It picks the newest **stable, immutable** upstream GitHub Release (`vX.Y.Z`, not a
+   prerelease) whose publish time, recorded by GitHub, is at least **72 hours old** (manual runs
+   too). An immutable release locks its tag, so that time really dates the commit; the fetched tag
+   must equal the commit the release names. Canary releases and `main` are
    never imported. It never goes backwards and refuses history that does not descend from the
    last import.
 2. It builds **one snapshot commit** on top of `color-hermes`: the upstream tree at that tag,
@@ -35,16 +40,18 @@ written down in this README.
 4. The `color/security-gate` status runs without executing any upstream code:
    - the Color IOC check, run from the trusted base commit;
    - gitleaks on a bare clone (the import's own gitleaks config and allow comments are ignored);
-   - osv-scanner with a trusted config and `--no-ignore`, failing closed on any scanner error and
-     on any known vulnerability that is new compared with the base.
+   - osv-scanner on every lockfile git lists, each passed explicitly, with a trusted config. It
+     fails closed: on any scanner error, on a lockfile missing from the report, and on any known
+     vulnerability that is new compared with the base.
    Scanner binaries are pinned and checksum-verified, and actions are pinned by SHA. The scan job
    is read-only; a separate job with no checkout publishes the status on the exact snapshot SHA.
 5. **A human merges.** Nothing merges automatically. Before merging, read every HIGH finding and
    the "high-risk paths" list in the PR body: dependency and lock files, installers, `tools/`,
    `approval/`, `plugins/` and `.pth` files.
 
-A HIGH finding means the technique is new to that file, for example a new read of browser login
-stores or a new pipe-to-shell outside the detection code and tests. It is not proof of malware.
+A HIGH finding means a line using that technique is new in that file, for example a new read of
+browser login stores or a new pipe-to-shell. Only test files under `tests/` are downgraded (not
+`conftest.py`); Hermes' own detection code in `approval/` is production code and is flagged too. It is not proof of malware.
 If the reviewer accepts it, an admin merges past the failed gate and writes why in the PR.
 
 ## Rules

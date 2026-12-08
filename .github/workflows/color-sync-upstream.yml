@@ -79,34 +79,34 @@ jobs:
         run: |
           set -euo pipefail
           stable='^v[0-9]{1,3}\.[0-9]{1,4}\.[0-9]{1,4}$'
-          # Stable, published releases with GitHub's own publish time.
+          # Stable, published, IMMUTABLE releases (the tag cannot move once published, so GitHub's
+          # own publish time dates the commit we fetch). The soak applies to manual input too.
           gh api --paginate "repos/$UPSTREAM_REPO/releases?per_page=100" \
-            --jq '.[] | select(.draft == false and .prerelease == false) | "\(.tag_name) \(.published_at)"' > "$RUNNER_TEMP/releases.txt"
-          now="$(date -u +%s)"; target=""
-          while read -r tag published; do
+            --jq '.[] | select(.draft == false and .prerelease == false and .immutable == true) | "\(.tag_name) \(.published_at) \(.target_commitish)"' > "$RUNNER_TEMP/releases.txt"
+          now="$(date -u +%s)"; target=""; release_sha=""
+          while read -r tag published commitish; do
             [[ "$tag" =~ $stable ]] || continue
-            if [ -n "${INPUT_TAG:-}" ]; then
-              [ "$tag" = "$INPUT_TAG" ] && { target="$tag"; break; }
-              continue
-            fi
+            [ -z "${INPUT_TAG:-}" ] || [ "$tag" = "$INPUT_TAG" ] || continue
             age=$(( (now - $(date -u -d "$published" +%s)) / 3600 ))
-            if [ "$age" -ge "$SOAK_HOURS" ]; then
-              if [ -z "$target" ] || [ "$(printf '%s\n%s\n' "$target" "$tag" | sort -V | tail -1)" = "$tag" ]; then target="$tag"; fi
+            [ "$age" -ge "$SOAK_HOURS" ] || continue
+            if [ -z "$target" ] || [ "$(printf '%s\n%s\n' "$target" "$tag" | sort -V | tail -1)" = "$tag" ]; then
+              target="$tag"; release_sha="$commitish"
             fi
           done < "$RUNNER_TEMP/releases.txt"
-          [ -n "$target" ] || { echo "::error::no matching stable upstream release (input='${INPUT_TAG:-}', soak ${SOAK_HOURS}h)"; exit 1; }
+          [ -n "$target" ] || { echo "::error::no immutable stable upstream release older than ${SOAK_HOURS}h (input='${INPUT_TAG:-}')"; exit 1; }
           git remote add upstream "https://github.com/$UPSTREAM_REPO.git"
           git fetch --quiet --no-tags upstream "+refs/tags/$target:refs/upstream-tags/$target"
           sha="$(git rev-parse "refs/upstream-tags/$target^{commit}")"
-          # Never go backwards, never import divergent history.
-          last="$(head -1 color/UPSTREAM 2>/dev/null | tr -cd '0-9a-f' || true)"
-          if [ -n "$last" ]; then
-            git fetch --quiet --no-tags upstream "$last" 2>/dev/null || true
-            if git merge-base --is-ancestor "$sha" "$last"; then echo "::notice::$target already imported"; sha=""
-            elif ! git merge-base --is-ancestor "$last" "$sha"; then echo "::error::$target ($sha) does not descend from the last import $last"; exit 1; fi
-          elif git merge-base --is-ancestor "$sha" HEAD; then
-            echo "::notice::$target is already in color-hermes history"; sha=""
+          # The fetched tag must be the commit the release names.
+          if [[ "$release_sha" =~ ^[0-9a-f]{40}$ ]] && [ "$release_sha" != "$sha" ]; then
+            echo "::error::tag $target is $sha but the release names $release_sha"; exit 1
           fi
+          # Never go backwards, never import divergent history. color/UPSTREAM is required.
+          last="$(head -1 color/UPSTREAM | tr -cd '0-9a-f')"
+          [[ "$last" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::color/UPSTREAM has no baseline commit"; exit 1; }
+          git fetch --quiet --no-tags upstream "$last"
+          if git merge-base --is-ancestor "$sha" "$last"; then echo "::notice::$target already imported"; sha=""
+          elif ! git merge-base --is-ancestor "$last" "$sha"; then echo "::error::$target ($sha) does not descend from the last import $last"; exit 1; fi
           echo "target=$target" >> "$GITHUB_OUTPUT"
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
           echo "Upstream target: $target (${sha:-nothing to do})"
@@ -123,8 +123,9 @@ jobs:
           git config user.email "color-hermes-sync[bot]@users.noreply.github.com"
           base="$(git rev-parse HEAD)"
           # Reject case aliases of the overlay paths (they collide on case-insensitive checkouts).
-          git ls-tree -r --name-only "$TARGET_SHA" > "$RUNNER_TEMP/paths.txt"
-          if grep -iE '^(\.github|color)(/|$)' "$RUNNER_TEMP/paths.txt" | grep -vE '^(\.github|color)(/|$)' > "$RUNNER_TEMP/alias.txt"; then
+          # Top-level names only, NUL-separated, so no path quoting can hide one.
+          git ls-tree -z --name-only "$TARGET_SHA" | tr '\0' '\n' > "$RUNNER_TEMP/top.txt"
+          if grep -ixE '\.github|color' "$RUNNER_TEMP/top.txt" | grep -vxE '\.github|color' > "$RUNNER_TEMP/alias.txt"; then
             echo "::error::upstream has case aliases of overlay paths"; cat "$RUNNER_TEMP/alias.txt"; exit 1
           fi
           export GIT_INDEX_FILE="$RUNNER_TEMP/sync.index"
@@ -149,8 +150,8 @@ jobs:
           if git ls-remote --exit-code origin "refs/heads/$branch" > "$RUNNER_TEMP/remote.txt"; then
             remote_sha="$(cut -f1 "$RUNNER_TEMP/remote.txt")"
             git fetch --quiet origin "$remote_sha"
-            if [ "$(git rev-parse "$remote_sha^{tree}")" = "$tree" ]; then head="$remote_sha"
-            else echo "::error::$branch exists with different content; close its PR and delete the branch to re-import"; exit 1; fi
+            if [ "$(git rev-parse "$remote_sha^{tree}")" = "$tree" ] && [ "$(git rev-parse "$remote_sha^")" = "$base" ]; then head="$remote_sha"
+            else echo "::error::$branch exists with different content or an older base; close its PR and delete the branch to re-import"; exit 1; fi
           else
             git push origin "$head:refs/heads/$branch"
           fi
@@ -162,6 +163,7 @@ jobs:
         if: steps.build.outputs.changed == 'true'
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
+          GH_REPO: ${{ github.repository }}
           BRANCH: ${{ steps.build.outputs.branch }}
           TARGET: ${{ steps.resolve.outputs.target }}
           TARGET_SHA: ${{ steps.resolve.outputs.sha }}
@@ -182,8 +184,9 @@ jobs:
             echo "<details><summary>High-risk paths changed ($(wc -l < "$RUNNER_TEMP/risky.txt"))</summary>"
             echo; echo '```'; head -300 "$RUNNER_TEMP/risky.txt"; echo '```'; echo "</details>"
           } > "$RUNNER_TEMP/body.md"
-          if gh pr view "$BRANCH" --json number >/dev/null 2>&1; then
-            gh pr edit "$BRANCH" --body-file "$RUNNER_TEMP/body.md"
+          num="$(gh pr list --head "$BRANCH" --base color-hermes --state open --json number --jq '.[0].number // empty')"
+          if [ -n "$num" ]; then
+            gh pr edit "$num" --body-file "$RUNNER_TEMP/body.md"
           else
             gh pr create --base color-hermes --head "$BRANCH" --title "chore(sync): import upstream Hermes Agent $TARGET" --body-file "$RUNNER_TEMP/body.md"
           fi
@@ -248,36 +251,49 @@ jobs:
           set -euo pipefail
           : > "$RUNNER_TEMP/osv.toml"
           git -C snapshot worktree add --detach "$RUNNER_TEMP/base" "$BASE" >/dev/null
+          # Enumerate the lockfiles from git (not from the filesystem walk) and pass each one with -L,
+          # with --all-packages so every scanned lockfile appears in the report. A lockfile missing
+          # from the report means extraction failed: the gate fails.
+          lockfiles() {
+            git -C "$1" ls-files -z | tr '\0' '\n' | grep -E '(^|/)(uv\.lock|poetry\.lock|package-lock\.json|pnpm-lock\.yaml|yarn\.lock|requirements[^/]*\.txt|Cargo\.lock|go\.sum)$' || true
+          }
           scan() {
+            local dir="$1" out="$2" args=()
+            lockfiles "$dir" > "$out.list"
+            if [ ! -s "$out.list" ]; then echo '{"results":[]}' > "$out"; return; fi
+            while IFS= read -r f; do args+=(-L "$f"); done < "$out.list"
             set +e
-            osv-scanner scan source --recursive --no-ignore --config "$RUNNER_TEMP/osv.toml" --format json "$1" > "$2" 2> "$2.err"
+            (cd "$dir" && osv-scanner scan source "${args[@]}" --all-packages --no-ignore --config "$RUNNER_TEMP/osv.toml" --format json) > "$out" 2> "$out.err"
             rc=$?
             set -e
             # 0 = no vulnerabilities, 1 = vulnerabilities found. Anything else is a scanner failure.
-            if [ "$rc" -ne 0 ] && [ "$rc" -ne 1 ]; then echo "::error::osv-scanner failed on $1 (exit $rc)"; tail -20 "$2.err"; exit 1; fi
+            if [ "$rc" -ne 0 ] && [ "$rc" -ne 1 ]; then echo "::error::osv-scanner failed on $dir (exit $rc)"; tail -20 "$out.err"; exit 1; fi
           }
           scan "$RUNNER_TEMP/base" "$RUNNER_TEMP/base.json"
           scan "$PWD/snapshot" "$RUNNER_TEMP/head.json"
           python3 -I - "$RUNNER_TEMP/base.json" "$RUNNER_TEMP/head.json" "$RUNNER_TEMP/base" "$PWD/snapshot" <<'PY'
-          import json, sys
+          import json, os, sys
           def load(p, root):
               d = json.load(open(p))  # invalid JSON fails the step
               if not isinstance(d.get("results"), list):
                   sys.exit(f"osv report {p} has no results list")
-              out = set()
+              expected = {l for l in open(p + ".list").read().splitlines() if l} if os.path.exists(p + ".list") else set()
+              seen, out = set(), set()
               for r in d["results"]:
-                  src = r.get("source", {}).get("path", "?").replace(root, "", 1)
+                  src = os.path.relpath(os.path.join(root, r.get("source", {}).get("path", "?")), root).replace(os.sep, "/")
+                  seen.add(src)
                   for pkg in r.get("packages", []):
                       p = pkg.get("package", {})
                       for v in pkg.get("vulnerabilities", []):
                           out.add(f'{src} {p.get("ecosystem","?")}/{p.get("name","?")}@{p.get("version","?")} {v.get("id")}')
-              return d, out
-          bd, base = load(sys.argv[1], sys.argv[3])
-          hd, head = load(sys.argv[2], sys.argv[4])
-          if bd["results"] and not hd["results"]:
-              sys.exit("head scan found no lockfiles although base had some: refusing")
+              missing = sorted(expected - seen)
+              if missing:
+                  sys.exit("osv-scanner did not report these lockfiles (extraction failed?): " + ", ".join(missing))
+              return expected, out
+          bl, base = load(sys.argv[1], sys.argv[3])
+          hl, head = load(sys.argv[2], sys.argv[4])
           new = sorted(head - base)
-          print(f"lockfiles scanned: base {len(bd['results'])}, head {len(hd['results'])}")
+          print(f"lockfiles scanned: base {len(bl)}, head {len(hl)}")
           if new:
               print("New known vulnerabilities introduced by this import:")
               print("\n".join(new))

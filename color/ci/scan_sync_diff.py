@@ -3,25 +3,28 @@
 
 Usage: python3 -I scan_sync_diff.py <base-sha> <head-sha>
 
-Reads ONLY git objects (git diff / git cat-file); it never imports, builds or runs any of the
-code under review, and the import's .gitattributes cannot hide content (blobs are read with
-git cat-file, which applies no attributes, textconv or filters). The workflow runs this file from the trusted base commit (color-hermes),
-never from the snapshot being reviewed.
+Reads ONLY git objects (git diff --raw / git cat-file); it never imports, builds or runs any of
+the code under review. The import's .gitattributes cannot hide content: blobs are read with
+`git cat-file --batch`, which applies no attributes, textconv or filters. The workflow runs this
+file from the trusted base commit (color-hermes), never from the snapshot being reviewed.
 
-A line rule is HIGH when the technique occurs MORE often in the new version of a file than in the
-old one (so a new occurrence is caught even when the file already had one), outside the few
-detection/test fixture paths. Exit 1 when any HIGH finding exists; MEDIUM findings are printed for
-the reviewer but do not fail the gate.
+A line rule fires when a line matching it is NEW in that file, compared by line content and
+multiplicity, so a replaced line is caught even when the file already had a match. HIGH rules are
+downgraded to MEDIUM only in test files under the top-level tests/ (never conftest.py or
+__init__.py, which run on import). Exit 1 when any HIGH finding exists; MEDIUM findings are
+printed for the reviewer but do not fail the gate.
 """
 from __future__ import annotations
 
+import json
 import re
 import subprocess
 import sys
+from collections import Counter
 
 HIGH, MEDIUM = "HIGH", "MEDIUM"
 
-# Patterns on ADDED content. Kept narrow on purpose: each HIGH one is a known install-time or
+# Patterns on ADDED lines. Kept narrow on purpose: each HIGH one is a known install-time or
 # exfiltration technique, not a style rule.
 LINE_RULES: list[tuple[str, str, re.Pattern[str]]] = [
     (HIGH, "decode-then-exec", re.compile(r"(exec|eval)\s*\(\s*(base64|codecs|zlib|marshal|bytes\.fromhex|__import__\(\s*['\"](base64|zlib|marshal))", re.I)),
@@ -38,33 +41,32 @@ LINE_RULES: list[tuple[str, str, re.Pattern[str]]] = [
 PATH_RULES: list[tuple[str, str, re.Pattern[str]]] = [
     (HIGH, "workflow-change", re.compile(r"^\.github/", re.I)),
     (HIGH, "python-startup-hook", re.compile(r"(\.pth|(^|/)(sitecustomize|usercustomize)\.py)$", re.I)),
-    (MEDIUM, "build-or-install-hook", re.compile(r"(^|/)(setup\.py|setup\.cfg|pyproject\.toml|package\.json|Dockerfile[^/]*|Makefile|install\.(sh|ps1)|hermes_bootstrap\.py|\.gitattributes)$", re.I)),
+    (MEDIUM, "build-or-install-hook", re.compile(r"(^|/)(setup\.py|setup\.cfg|pyproject\.toml|package\.json|Dockerfile[^/]*|Makefile|install\.(sh|ps1)|hermes_bootstrap\.py|\.gitattributes|\.gitmodules)$", re.I)),
     (MEDIUM, "lockfile", re.compile(r"(^|/)(uv\.lock|package-lock\.json|pnpm-lock\.yaml|poetry\.lock|requirements[^/]*\.txt|flake\.lock)$", re.I)),
 ]
 
 BINARY_EXT = re.compile(r"\.(exe|dll|so|dylib|bin|pyc|whl|jar|node|msi|scr)$", re.I)
 SCRIPT_EXT = re.compile(r"\.(bat|cmd|ps1|vbs|sh)$", re.I)
-NPM_HOOK = re.compile(r'"(preinstall|install|postinstall|prepare)"\s*:', re.I)
-# Hermes ships its own threat-detection rules and tests, which quote IOC strings on purpose.
-# Only these exact places are downgraded to MEDIUM (top-level tests/, the detection rules).
-FIXTURE_PATHS = re.compile(r"^(tests/|approval/detection/|approval/threat_patterns\.py$)")
+# Test files quote IOC strings on purpose; production code (including approval/detection) does not
+# get this exemption.
+FIXTURE_PATHS = re.compile(r"^tests/(?!(.*/)?(conftest|__init__)\.py$)")
 # Removing a guard is as dangerous as adding malware.
 SECURITY_FILES = re.compile(r"^(?!tests/)(approval/|.*(file_safety|url_safety|redact|sandbox)[^/]*\.py$)")
-OVERLAY_ALIAS = re.compile(r"^(\.github|color)(/|$)", re.I)
-
-# Content is read with cat-file (no attributes, textconv or filters apply); --raw -z never quotes.
-GIT = ["git"]
+OVERLAY = re.compile(r"^(\.github|color)(/|$)")
+OVERLAY_ANY_CASE = re.compile(r"^(\.github|color)(/|$)", re.I)
+NPM_LIFECYCLE = ("preinstall", "install", "postinstall", "prepare", "preprepare", "postprepare", "prepublish")
+GITLINK, SYMLINK = "160000", "120000"
 
 
 def git_bytes(*args: str) -> bytes:
-    return subprocess.run([*GIT, *args], check=True, capture_output=True).stdout
+    return subprocess.run(["git", *args], check=True, capture_output=True).stdout
 
 
 class Blobs:
     """One `git cat-file --batch` process for every blob (one git call per file is far too slow)."""
 
     def __init__(self) -> None:
-        self.proc = subprocess.Popen([*GIT, "cat-file", "--batch"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        self.proc = subprocess.Popen(["git", "cat-file", "--batch"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
 
     def text(self, sha: str) -> str:
         if not sha or set(sha) == {"0"}:
@@ -75,21 +77,45 @@ class Blobs:
         header = self.proc.stdout.readline().split()
         if len(header) != 3 or header[1] != b"blob":
             raise SystemExit(f"cannot read blob {sha}: {header!r}")
-        data = self.proc.stdout.read(int(header[2]))
-        self.proc.stdout.read(1)  # trailing newline
+        size = int(header[2])
+        data = self.proc.stdout.read(size)
+        if len(data) != size or self.proc.stdout.read(1) != b"\n":
+            raise SystemExit(f"short read for blob {sha}")
         return data.decode("utf-8", "replace")
 
+    def close(self) -> None:
+        assert self.proc.stdin
+        self.proc.stdin.close()
+        if self.proc.wait() != 0:
+            raise SystemExit("git cat-file --batch failed")
 
-def main() -> int:
-    if len(sys.argv) != 3:
-        print(__doc__)
-        return 2
-    base, head = sys.argv[1], sys.argv[2]
-    findings: list[tuple[str, str, str]] = []
 
+def npm_hook_changes(old_text: str, new_text: str) -> list[str]:
+    """Lifecycle scripts that are new or whose command changed."""
+
+    def hooks(text: str) -> dict[str, str] | None:
+        if not text.strip():
+            return {}
+        try:
+            scripts = json.loads(text).get("scripts") or {}
+        except (ValueError, AttributeError):
+            return None
+        if not isinstance(scripts, dict):
+            return None
+        return {k: str(v) for k, v in scripts.items() if k in NPM_LIFECYCLE}
+
+    old, new = hooks(old_text), hooks(new_text)
+    if new is None:
+        return ["unparseable package.json"]
+    old = old or {}
+    return [f"{k}: {v[:120]}" for k, v in new.items() if old.get(k) != v]
+
+
+def parse_raw(base: str, head: str) -> list[tuple[str, str, str, str, str, str]]:
     # --raw -z: NUL-separated, paths never quoted. Entry = ":<m1> <m2> <s1> <s2> <status>\0<path>\0".
-    raw = git_bytes("diff", "--raw", "-z", "--no-renames", "--no-abbrev", base, head).split(b"\0")
-    entries: list[tuple[str, str, str, str, str, str]] = []
+    # --ignore-submodules=none so the import's .gitmodules cannot hide a gitlink.
+    raw = git_bytes("diff", "--raw", "-z", "--no-renames", "--no-abbrev", "--ignore-submodules=none", base, head).split(b"\0")
+    entries = []
     i = 0
     while i + 1 < len(raw):
         meta = raw[i].decode()
@@ -99,23 +125,33 @@ def main() -> int:
             continue
         old_mode, new_mode, old_sha, new_sha, status = meta[1:].split()
         entries.append((old_mode, new_mode, old_sha, new_sha, status[0], path))
+    return entries
 
+
+def main() -> int:
+    if len(sys.argv) != 3:
+        print(__doc__)
+        return 2
+    base, head = sys.argv[1], sys.argv[2]
+    findings: list[tuple[str, str, str]] = []
+    entries = parse_raw(base, head)
+    # A deleted file counts as moved only when identical content is added elsewhere.
+    added_blobs = {e[3] for e in entries if e[4] == "A"}
     blobs = Blobs()
-    added_names = {p.rsplit("/", 1)[-1] for *_, st, p in entries if st == "A"}
     changed = 0
     for old_mode, new_mode, old_sha, new_sha, status, path in entries:
         if status == "D":
             if SECURITY_FILES.search(path):
-                moved = path.rsplit("/", 1)[-1] in added_names
-                findings.append((MEDIUM if moved else HIGH, "security-file-moved" if moved else "security-file-removed", path))
+                moved = old_mode != GITLINK and old_sha in added_blobs
+                findings.append((MEDIUM, "security-file-moved", path) if moved else (HIGH, "security-file-removed", path))
             continue
         changed += 1
-        if OVERLAY_ALIAS.search(path) and not re.match(r"^(\.github|color)(/|$)", path):
+        if OVERLAY_ANY_CASE.search(path) and not OVERLAY.search(path):
             findings.append((HIGH, "overlay-case-alias", path))
-        if new_mode == "160000":
+        if new_mode == GITLINK:
             findings.append((HIGH, "gitlink-submodule", path))
             continue
-        if new_mode == "120000":
+        if new_mode == SYMLINK:
             findings.append((HIGH, "symlink", path))
             continue
         if BINARY_EXT.search(path):
@@ -127,17 +163,21 @@ def main() -> int:
                 findings.append((sev, name, path))
 
         new_text = blobs.text(new_sha)
-        old_text = blobs.text(old_sha) if status != "A" else ""
+        # A gitlink replaced by a file has no old blob: scan the new file in full.
+        old_text = blobs.text(old_sha) if status != "A" and old_mode not in (GITLINK, SYMLINK) else ""
+        added_lines = list((Counter(ln.strip() for ln in new_text.splitlines()) - Counter(ln.strip() for ln in old_text.splitlines())).elements())
         fixture = bool(FIXTURE_PATHS.search(path))
         for sev, name, rx in LINE_RULES:
-            new_hits = rx.findall(new_text)
-            if len(new_hits) <= len(rx.findall(old_text)):
-                continue  # no new occurrence of this technique in this file
+            hits = [ln for ln in added_lines if rx.search(ln)]
+            if not hits:
+                continue
             level = MEDIUM if (sev == HIGH and fixture) else sev
-            sample = next((ln.strip()[:160] for ln in new_text.splitlines() if rx.search(ln) and ln not in old_text), "")
-            findings.append((level, name, f"{path}: {sample}"))
-        if path.endswith("package.json") and len(NPM_HOOK.findall(new_text)) > len(NPM_HOOK.findall(old_text)):
-            findings.append((HIGH, "npm-lifecycle-script", path))
+            more = f" (+{len(hits) - 1} more)" if len(hits) > 1 else ""
+            findings.append((level, name, f"{path}: {hits[0][:160]}{more}"))
+        if path.endswith("package.json"):
+            for hook in npm_hook_changes(old_text, new_text):
+                findings.append((HIGH, "npm-lifecycle-script", f"{path}: {hook}"))
+    blobs.close()
 
     seen: set[tuple[str, str, str]] = set()
     high = 0
