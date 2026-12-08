@@ -1,2 +1,0 @@
-# Keep shell scripts, Dockerfiles and configs LF on every checkout (they run on Linux).
-* text=auto eol=lf
