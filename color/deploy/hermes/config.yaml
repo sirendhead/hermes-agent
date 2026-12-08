@@ -100,7 +100,7 @@ security:
 # --- Web: use ONE keyed provider for search AND extract, so pages are read by the provider and not fetched by Hermes.
 # The egress list allows only that provider's host; a direct page fetch would be refused by the proxy.
 web:
-  backend: REPLACE_SEARCH_BACKEND     # operator decision; options in color/deploy/README.md (search section); its key name goes in secrets/hermes.env
+  backend: tavily                     # plugins/web/tavily/plugin.yaml:6-7 (provides_web_providers: tavily); key env TAVILY_API_KEY (plugins/web/tavily/provider.py:3), host api.tavily.com (provider.py:44)
   keyless_fallback: false             # config_defaults.py:389 (the free-tier ring would call other hosts)
   keyless_rescue: false               # config_defaults.py:393
 

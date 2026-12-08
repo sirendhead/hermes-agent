@@ -19,13 +19,13 @@ The same `compose.yaml` runs on the Mac mini and on a Linux VPS. The macOS piece
    `feature_disabled` and `/connections/open` returns 404. Do the engine item of ace-desktop#1339 first
    (flag on, migration 0274 and the `EXTERNAL_RELAY` Durable Object binding verified in prod).
 2. Vault labels (labels only, never values in chat): `ACE_RELAY_TOKEN` (created at registration, step 4),
-   `HERMES_API_SERVER_KEY` (generate: `openssl rand -hex 32`, at least 16 characters), `HERMES_COLORLLM_KEY`, and one search-provider key label.
+   `HERMES_API_SERVER_KEY` (generate: `openssl rand -hex 32`, at least 16 characters), `HERMES_COLORLLM_KEY`, and `HERMES_TAVILY_KEY` (the operator creates the Tavily key in their own Tavily account and stores it in Vault, never in chat).
 3. **`HERMES_COLORLLM_KEY` is a gateway key, not the subscription token.** Mint it with the color-llm key tooling (`colorllm-onboard`): scoped to the two models
    `claude-sub/sonnet` and `claude-sub/haiku`, with a monthly spend budget and an alert, and nothing else. The Claude subscription OAuth token stays on the gateway and
    must never be copied to this machine; `auth.adopt_external_logins` is `false` in `hermes/config.yaml` and the box has no `~/.claude` or `~/.codex` login to adopt anyway.
-4. A search provider is chosen (next section), `hermes/config.yaml` `web.backend` and `egress-proxy/allow.txt` are filled.
+4. Search is Tavily (next section): `web.backend` and the allowlist are already set; no placeholders remain.
 
-## Search provider (operator decision; the config still says `REPLACE_SEARCH_*`)
+## Search provider (decided: Tavily)
 
 Hermes bundles these web providers (`plugins/web/*/plugin.yaml`; selected by `web.backend`, `config_defaults.py:381-398`):
 
@@ -37,14 +37,15 @@ Hermes bundles these web providers (`plugins/web/*/plugin.yaml`; selected by `we
 | `parallel` | yes | yes | `PARALLEL_API_KEY` (`parallel/provider.py:3`) | Paid, key required. |
 | `perplexity` | yes | yes (snippets) | `PERPLEXITY_API_KEY` (`perplexity/provider.py:21`) | Paid, key required. |
 | `brave-free` | yes | no | `BRAVE_SEARCH_API_KEY` | 2,000 queries per month free (`brave_free/provider.py:1`); needs a second provider for extract. |
-| `searxng` | yes | no | `SEARXNG_URL` (your instance) | Free and private, but you must run it and add its host to the allowlist. |
+| `searxng` | yes | no | `SEARXNG_URL` (your instance) | Free, but it forwards queries to its upstream engines; you must run it and add its host to the allowlist. |
 | `ddgs` | yes | no | none | Needs the `ddgs` Python package, which this image does not install. Rate-limited scraping. |
 | `keenable` | yes | yes | `KEENABLE_API_KEY` (optional, `keenable/provider.py:3`) | Keyless free tier is part of the default rotation, which `web.keyless_*: false` turns off. |
 | `xai`, `openai-native` | yes | no | OAuth or `XAI_API_KEY` | Need a second login or the Codex transport; not suited to a locked box. |
 
-**Recommendation: `tavily`.** It is the only listed option that does search and page extract with one key and one host (`api.tavily.com`), which is what the
-egress design needs (the provider reads pages, Hermes never fetches arbitrary sites). To go live: set `web.backend: tavily`, set the allowlist line to
-`^api\.tavily\.com$`, and store the key under the Vault label `TAVILY_API_KEY`. Price, free-tier size and data-retention terms are not in the code: check
+**Decision (operator, 2026-12-08): `tavily`.** The operator creates the Tavily API key in their own Tavily account and stores it in Color Vault under the label `HERMES_TAVILY_KEY`: never in chat, a ticket or the repo. `push-secrets.cjs hermes` writes it to `hermes.env` as `TAVILY_API_KEY`, the name Hermes reads. Already set: `web.backend: tavily` (`plugins/web/tavily/plugin.yaml:6-7`) and the allowlist line `^api.tavily.com$`.
+
+Why Tavily: it is the only listed option that does search and page extract with one key and one host (`api.tavily.com`), which is what the
+egress design needs (the provider reads pages, Hermes never fetches arbitrary sites). Price, free-tier size and data-retention terms are not in the code: check
 the vendor's current pricing and privacy pages before deciding. `searxng` on your own host does **not** keep queries private: it forwards them to whichever upstream engines it is configured with. If research terms must not leave the
 company at all, no listed provider meets that; do not enable web search. The keyless rings stay off either way (`web.keyless_fallback` and `web.keyless_rescue` are `false`).
 
@@ -114,8 +115,7 @@ the commit pinned in `compose.yaml` (`HERMES_COMMIT`); its Dockerfile pins its o
 1. **Forward proxy (primary).** `hermes` and `ace-relay` sit on a Docker `internal` network that has no route out. The only
    way out is `egress-proxy`, which tunnels HTTPS (port 443 only) to hosts matching `egress-proxy/allow.txt` and refuses everything else. This is enforced by
    Docker networking inside the Colima VM, so it works the same on macOS and Linux.
-   `cp egress-proxy/allow.txt.example egress-proxy/allow.txt`, then replace `REPLACE_SEARCH_HOST`. The ACE engine host and `llm.colorverse.dev` are already in the example.
-   Left as is, the placeholder matches nothing, so search fails closed.
+   `cp egress-proxy/allow.txt.example egress-proxy/allow.txt`, as is. It already lists the ACE engine host, `llm.colorverse.dev` and `api.tavily.com`; any other host is refused.
 2. **Host backstop (Linux or inside the Colima VM).** `host/nftables-egress.nft` drops anything from the egress bridge that is not the proxy's TCP 443 or DNS, and any
    container traffic to private or link-local ranges. macOS itself has no nftables, so the layer-2 backstop is **optional on the Mac mini**:
    `start-stack.sh` loads it into the Colima VM only if `nft` exists there (`colima ssh -- sudo apt-get install -y nftables` once). The macOS application firewall
