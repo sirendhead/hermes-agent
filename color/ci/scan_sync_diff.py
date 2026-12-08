@@ -111,6 +111,16 @@ def npm_hook_changes(old_text: str, new_text: str) -> list[str]:
     return [f"{k}: {v[:120]}" for k, v in new.items() if old.get(k) != v]
 
 
+def match_spans(text: str, rx: re.Pattern[str]) -> Counter[str]:
+    """Whitespace-normalised full source lines covering each match of rx."""
+    spans: Counter[str] = Counter()
+    for m in rx.finditer(text):
+        start = text.rfind("\n", 0, m.start()) + 1
+        end = text.find("\n", m.end())
+        spans[" ".join(text[start:len(text) if end < 0 else end].split())] += 1
+    return spans
+
+
 def parse_raw(base: str, head: str) -> list[tuple[str, str, str, str, str, str]]:
     # --raw -z: NUL-separated, paths never quoted. Entry = ":<m1> <m2> <s1> <s2> <status>\0<path>\0".
     # --ignore-submodules=none so the import's .gitmodules cannot hide a gitlink.
@@ -165,10 +175,11 @@ def main() -> int:
         new_text = blobs.text(new_sha)
         # A gitlink replaced by a file has no old blob: scan the new file in full.
         old_text = blobs.text(old_sha) if status != "A" and old_mode not in (GITLINK, SYMLINK) else ""
-        added_lines = list((Counter(ln.strip() for ln in new_text.splitlines()) - Counter(ln.strip() for ln in old_text.splitlines())).elements())
         fixture = bool(FIXTURE_PATHS.search(path))
         for sev, name, rx in LINE_RULES:
-            hits = [ln for ln in added_lines if rx.search(ln)]
+            # Matches are found on the whole blob (a call split across lines still matches) and
+            # compared as multisets of the source-line spans that contain them.
+            hits = list((match_spans(new_text, rx) - match_spans(old_text, rx)).elements())
             if not hits:
                 continue
             level = MEDIUM if (sev == HIGH and fixture) else sev

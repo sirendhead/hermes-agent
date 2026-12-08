@@ -82,24 +82,27 @@ jobs:
           # Stable, published, IMMUTABLE releases (the tag cannot move once published, so GitHub's
           # own publish time dates the commit we fetch). The soak applies to manual input too.
           gh api --paginate "repos/$UPSTREAM_REPO/releases?per_page=100" \
-            --jq '.[] | select(.draft == false and .prerelease == false and .immutable == true) | "\(.tag_name) \(.published_at) \(.target_commitish)"' > "$RUNNER_TEMP/releases.txt"
-          now="$(date -u +%s)"; target=""; release_sha=""
-          while read -r tag published commitish; do
+            --jq '.[] | select(.draft == false and .prerelease == false and .immutable == true) | "\(.tag_name) \(.published_at)"' > "$RUNNER_TEMP/releases.txt"
+          now="$(date -u +%s)"; target=""
+          while read -r tag published; do
             [[ "$tag" =~ $stable ]] || continue
             [ -z "${INPUT_TAG:-}" ] || [ "$tag" = "$INPUT_TAG" ] || continue
             age=$(( (now - $(date -u -d "$published" +%s)) / 3600 ))
             [ "$age" -ge "$SOAK_HOURS" ] || continue
             if [ -z "$target" ] || [ "$(printf '%s\n%s\n' "$target" "$tag" | sort -V | tail -1)" = "$tag" ]; then
-              target="$tag"; release_sha="$commitish"
+              target="$tag"
             fi
           done < "$RUNNER_TEMP/releases.txt"
           [ -n "$target" ] || { echo "::error::no immutable stable upstream release older than ${SOAK_HOURS}h (input='${INPUT_TAG:-}')"; exit 1; }
           git remote add upstream "https://github.com/$UPSTREAM_REPO.git"
           git fetch --quiet --no-tags upstream "+refs/tags/$target:refs/upstream-tags/$target"
           sha="$(git rev-parse "refs/upstream-tags/$target^{commit}")"
-          # The fetched tag must be the commit the release names.
-          if [[ "$release_sha" =~ ^[0-9a-f]{40}$ ]] && [ "$release_sha" != "$sha" ]; then
-            echo "::error::tag $target is $sha but the release names $release_sha"; exit 1
+          # The fetched tag must be the commit the release is bound to (immutability is checked above).
+          release_sha="$(gh api graphql -F owner="${UPSTREAM_REPO%/*}" -F name="${UPSTREAM_REPO#*/}" -F tag="$target" \
+            -f query='query($owner:String!,$name:String!,$tag:String!){repository(owner:$owner,name:$name){release(tagName:$tag){tagCommit{oid}}}}' \
+            --jq '.data.repository.release.tagCommit.oid // ""')"
+          if ! [[ "$release_sha" =~ ^[0-9a-f]{40}$ ]] || [ "$release_sha" != "$sha" ]; then
+            echo "::error::tag $target is $sha but the release is bound to '${release_sha}'"; exit 1
           fi
           # Never go backwards, never import divergent history. color/UPSTREAM is required.
           last="$(head -1 color/UPSTREAM | tr -cd '0-9a-f')"
@@ -150,7 +153,8 @@ jobs:
           if git ls-remote --exit-code origin "refs/heads/$branch" > "$RUNNER_TEMP/remote.txt"; then
             remote_sha="$(cut -f1 "$RUNNER_TEMP/remote.txt")"
             git fetch --quiet origin "$remote_sha"
-            if [ "$(git rev-parse "$remote_sha^{tree}")" = "$tree" ] && [ "$(git rev-parse "$remote_sha^")" = "$base" ]; then head="$remote_sha"
+            # Exactly one parent (the base): a merge commit would hide its own changes from git log -p.
+            if [ "$(git rev-parse "$remote_sha^{tree}")" = "$tree" ] && [ "$(git show -s --format=%P "$remote_sha")" = "$base" ]; then head="$remote_sha"
             else echo "::error::$branch exists with different content or an older base; close its PR and delete the branch to re-import"; exit 1; fi
           else
             git push origin "$head:refs/heads/$branch"
@@ -164,6 +168,7 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
           GH_REPO: ${{ github.repository }}
+          OWNER: ${{ github.repository_owner }}
           BRANCH: ${{ steps.build.outputs.branch }}
           TARGET: ${{ steps.resolve.outputs.target }}
           TARGET_SHA: ${{ steps.resolve.outputs.sha }}
@@ -184,7 +189,10 @@ jobs:
             echo "<details><summary>High-risk paths changed ($(wc -l < "$RUNNER_TEMP/risky.txt"))</summary>"
             echo; echo '```'; head -300 "$RUNNER_TEMP/risky.txt"; echo '```'; echo "</details>"
           } > "$RUNNER_TEMP/body.md"
-          num="$(gh pr list --head "$BRANCH" --base color-hermes --state open --json number --jq '.[0].number // empty')"
+          # Only an open PR from THIS repo whose head is exactly our snapshot (a same-named branch in
+          # another fork must not match).
+          num="$(gh pr list --head "$BRANCH" --base color-hermes --state open --json number,headRepositoryOwner,headRefOid \
+            --jq '[.[] | select(.headRepositoryOwner.login == $ENV.OWNER and .headRefOid == $ENV.HEAD_SHA)][0].number // empty')"
           if [ -n "$num" ]; then
             gh pr edit "$num" --body-file "$RUNNER_TEMP/body.md"
           else
@@ -214,7 +222,7 @@ jobs:
         run: |
           set -euo pipefail
           [ "$(git rev-parse HEAD)" = "$HEAD_SHA" ] || { echo "::error::checkout is not $HEAD_SHA"; exit 1; }
-          [ "$(git rev-parse HEAD^)" = "$BASE" ] || { echo "::error::snapshot parent is not $BASE"; exit 1; }
+          [ "$(git show -s --format=%P HEAD)" = "$BASE" ] || { echo "::error::snapshot must have exactly one parent, $BASE"; exit 1; }
 
       - name: Install pinned scanners (checksum-verified)
         run: |
@@ -255,13 +263,30 @@ jobs:
           # with --all-packages so every scanned lockfile appears in the report. A lockfile missing
           # from the report means extraction failed: the gate fails.
           lockfiles() {
-            git -C "$1" ls-files -z | tr '\0' '\n' | grep -E '(^|/)(uv\.lock|poetry\.lock|package-lock\.json|pnpm-lock\.yaml|yarn\.lock|requirements[^/]*\.txt|Cargo\.lock|go\.sum)$' || true
+            # git must succeed; filtering stays NUL-safe (a path containing a newline fails the gate).
+            git -C "$1" ls-files -z > "$2.all"
+            python3 -I - "$2.all" > "$2.list" <<'PY'
+          import re, sys
+          rx = re.compile(r"(^|/)(uv\.lock|poetry\.lock|[^/]*package-lock\.json|pnpm-lock\.yaml|yarn\.lock|requirements[^/]*\.txt|Cargo\.lock|go\.sum)$")
+          for p in open(sys.argv[1], "rb").read().decode("utf-8", "surrogateescape").split("\0"):
+              if p and rx.search(p):
+                  if "\n" in p or "\r" in p:
+                      sys.exit(f"lockfile path with a newline: {p!r}")
+                  print(p)
+          PY
           }
           scan() {
             local dir="$1" out="$2" args=()
-            lockfiles "$dir" > "$out.list"
+            lockfiles "$dir" "$out"
             if [ ! -s "$out.list" ]; then echo '{"results":[]}' > "$out"; return; fi
-            while IFS= read -r f; do args+=(-L "$f"); done < "$out.list"
+            while IFS= read -r f; do
+              # Non-standard names (e.g. nix/node-gyp-11-4-0-package-lock.json) need the parser named.
+              case "$(basename "$f")" in
+                package-lock.json) args+=(-L "$f") ;;
+                *-package-lock.json) args+=(-L "package-lock.json:$f") ;;
+                *) args+=(-L "$f") ;;
+              esac
+            done < "$out.list"
             set +e
             (cd "$dir" && osv-scanner scan source "${args[@]}" --all-packages --no-ignore --config "$RUNNER_TEMP/osv.toml" --format json) > "$out" 2> "$out.err"
             rc=$?
@@ -292,6 +317,8 @@ jobs:
               return expected, out
           bl, base = load(sys.argv[1], sys.argv[3])
           hl, head = load(sys.argv[2], sys.argv[4])
+          if bl and not hl:
+              sys.exit("the import has no lockfiles although the base had some: refusing")
           new = sorted(head - base)
           print(f"lockfiles scanned: base {len(bl)}, head {len(hl)}")
           if new:
