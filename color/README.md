@@ -45,7 +45,7 @@ If the reviewer accepts it, an admin merges past the failed gate and writes why 
 
 - Never re-add a broad personal access token. The sync uses a GitHub App installed **only on this
   repo**: Contents R/W, Pull requests R/W, Metadata R, **no Workflows**. Repo variable
-  `SYNC_APP_ID`, repo secret `SYNC_APP_KEY`.
+  `SYNC_APP_CLIENT_ID`, repo secret `SYNC_APP_KEY`.
 - Never re-enable upstream workflows. Color workflows are named `color-*.yml`.
 - `color-hermes` is protected: PR required, code-owner review, the `color/security-gate` status
   required, no force-push. `main` and `upstream-main` are frozen (the old mirror is not updated any more).
