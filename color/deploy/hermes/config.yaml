@@ -11,11 +11,23 @@
 # --- Model: the operator fills the placeholders. The key is read from HERMES_MODEL_API_KEY (env, via config_secret_refs.py).
 _config_version: 57                   # config_defaults.py:2663; matches the pinned commit so no migration tries to rewrite this read-only file
 
+# --- Model: the color-llm gateway (LiteLLM, OpenAI-compatible) with a scoped, budgeted gateway key. The subscription OAuth token
+# stays on the gateway; this box only ever holds the gateway key (Vault label HERMES_COLORLLM_KEY).
+# Keys (config_defaults.py:23 "model"; cli-config.yaml.example:78-124): provider "custom" = any other OpenAI-compatible endpoint (:107-109),
+# default = model name, base_url = endpoint, api_key = ${ENV} reference expanded at load time (hermes_cli/config_secret_refs.py:1-12).
 model:
-  provider: REPLACE_PROVIDER          # for an OpenAI-compatible gateway use: custom
-  default: REPLACE_MODEL_NAME
-  base_url: REPLACE_LLM_BASE_URL      # must be on the egress allowlist (egress-proxy/allow.txt)
-  api_key: ${HERMES_MODEL_API_KEY}
+  provider: custom
+  default: claude-sub/sonnet
+  base_url: https://llm.colorverse.dev/v1     # host must be on the egress allowlist (egress-proxy/allow.txt)
+  api_key: ${HERMES_COLORLLM_KEY}
+
+# Fallback model on the same gateway (config_defaults.py:25 fallback_providers; entry format in
+# website/docs/user-guide/features/fallback-providers.md:123-132: provider custom + base_url + key_env = env var NAME).
+fallback_providers:
+  - provider: custom
+    model: claude-sub/haiku
+    base_url: https://llm.colorverse.dev/v1
+    key_env: HERMES_COLORLLM_KEY
 
 # --- Tools: allowlist, not denylist (config_defaults.py:31 toolsets; tools/toolsets.py:973 _get_platform_tools)
 # Only web research and built-in memory. No terminal, file, code execution, browser, delegation, cron, skills
@@ -79,7 +91,7 @@ mcp_servers: {}
 
 # --- Logins and installs (config_defaults.py:1696-1740; adopt_external_logins :1702, allow_lazy_installs :1739, allow_private_urls :1712)
 auth:
-  adopt_external_logins: false        # never borrow ~/.codex or ~/.claude logins
+  adopt_external_logins: false        # never borrow ~/.codex or ~/.claude logins (the box has none anyway)
 security:
   allow_lazy_installs: false          # no pip installs at runtime
   allow_private_urls: false           # no fetches of private IPs (SSRF guard)
@@ -88,7 +100,7 @@ security:
 # --- Web: use ONE keyed provider for search AND extract, so pages are read by the provider and not fetched by Hermes.
 # The egress list allows only that provider's host; a direct page fetch would be refused by the proxy.
 web:
-  backend: REPLACE_WEB_BACKEND        # e.g. tavily | exa | firecrawl; its API key name goes in secrets/hermes.env
+  backend: REPLACE_SEARCH_BACKEND     # operator decision; options in color/deploy/README.md (search section); its key name goes in secrets/hermes.env
   keyless_fallback: false             # config_defaults.py:389 (the free-tier ring would call other hosts)
   keyless_rescue: false               # config_defaults.py:393
 

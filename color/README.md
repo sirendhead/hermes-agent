@@ -1,8 +1,8 @@
 # Color overlay for the Hermes Agent fork
 
 This fork began as a place to **learn patterns** from NousResearch/Hermes-Agent (operator decision
-2026-08-11). **Decision change, 2026-12-08 (ace-desktop#1339):** Hermes may run as an ACE external bot, but
-**only on one dedicated VPS**, over the `socket_relay` transport (the box dials out; no inbound port), as a research
+2026-08-11). **Decision change, 2026-12-08 (ace-desktop#1339; host retargeted to a Mac mini and the LLM to the color-llm gateway the same day):** Hermes may run as an ACE external bot, but
+**only on one dedicated host (a Mac mini; a Linux VPS is a supported variant)**, over the `socket_relay` transport (the box dials out; no inbound port), as a research
 and memory assistant with no shell and no file-write tools. It still never runs on a machine that holds secrets
 (developer machines, shared servers). The fork has to stay current with upstream without letting upstream code act
 on this repository.
@@ -24,9 +24,9 @@ Only two paths. They are never imported from upstream:
   - `color/ace-relay/`: the adapter between ACE's `socket_relay` WebSocket and Hermes' OpenAI-compatible
     `api_server`. Node 22, no runtime dependencies, tests against a mock relay and a mock Hermes
     (`cd color/ace-relay && npm test`; Hermes is never started by the tests).
-  - `color/deploy/`: the VPS kit. `compose.yaml` (Hermes pinned to a commit, api_server only, plus the adapter and an egress
-    proxy), the locked `hermes/config.yaml`, the egress allowlist and nftables backstop, `.env.example` (names only), and
-    `README.md`, the operator runbook (bootstrap, registration, secrets from Vault labels, revoke, pilot checklist).
+  - `color/deploy/`: the deploy kit (Mac mini runbook, VPS variant). `compose.yaml` (Hermes pinned to a commit, api_server only, plus the adapter and an egress
+    proxy), the locked `hermes/config.yaml`, the egress allowlist and nftables backstop (Linux or inside the Colima VM), `host/macos/` (LaunchDaemon + start script), `.env.example` (names only), and
+    `README.md`, the operator runbook (Mac bootstrap, search provider choice, registration, secrets from Vault labels, revoke, pilot checklist).
 
 After the first gated import, every other path equals upstream at the commit named in
 `color/UPSTREAM`. Do not edit upstream
@@ -73,6 +73,6 @@ If the reviewer accepts it, an admin merges past the failed gate and writes why 
 - `color-hermes` is protected: PR required, code-owner review (stale approvals dismissed, the most
   recent push must be approved), the `color/security-gate` status (source: GitHub Actions)
   required, no force-push. `main` and `upstream-main` are frozen (the old mirror is not updated any more).
-- Run Hermes only through `color/deploy` on the dedicated VPS. Do not run Hermes from this checkout on a machine that holds secrets. Its defaults are unsafe
+- Run Hermes only through `color/deploy` on the dedicated host. Do not run Hermes from this checkout on a machine that holds secrets. Its defaults are unsafe
   for shared use: local terminal backend, `smart` approvals, in-process plugins, adoption of
   external logins, lazy installs, a non-strict gateway.

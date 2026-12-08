@@ -5,7 +5,11 @@
 #   hermes        api_server platform only (config.yaml mounted read-only), internal network, no published ports, locked config
 #   ace-relay     dials out to ACE (WSS), calls hermes over the internal network
 #
-# Secrets are NOT in this file or in the repo: /etc/color-hermes/{relay,hermes}.env (root:root 0600), see README.md.
+# Secrets are NOT in this file or in the repo: $COLOR_HERMES_SECRETS_DIR/{relay,hermes}.env (owner-only 0600), see README.md.
+# Runs unchanged on macOS (Colima or OrbStack, arm64) and on a Linux VPS. Only two directories differ; set them in color/deploy/.env:
+#   macOS: HERMES_DATA_DIR=/Users/hermes/color-hermes/data   COLOR_HERMES_SECRETS_DIR=/Users/hermes/color-hermes/secrets
+#   VPS:   the defaults (/srv/color-hermes/data, /etc/color-hermes)
+# Images are built from source on the host, so they are native (arm64 on Apple Silicon); there is no platform: pin.
 name: color-hermes
 
 x-hardening: &hardening
@@ -45,7 +49,7 @@ services:
     user: "10000:10000"
     command: ["gateway", "run"]
     env_file:
-      - /etc/color-hermes/hermes.env        # API_SERVER_KEY, HERMES_MODEL_API_KEY, <search provider key>
+      - ${COLOR_HERMES_SECRETS_DIR:-/etc/color-hermes}/hermes.env        # API_SERVER_KEY, HERMES_COLORLLM_KEY, <search provider key>
     environment:
       HERMES_UID: "10000"
       HERMES_GID: "10000"
@@ -61,7 +65,7 @@ services:
       HTTP_PROXY: http://egress-proxy:8888
       NO_PROXY: localhost,127.0.0.1,egress-proxy,ace-relay
     volumes:
-      - /srv/color-hermes/data:/opt/data
+      - ${HERMES_DATA_DIR:-/srv/color-hermes/data}:/opt/data
       # The locked policy file, read-only: Hermes cannot rewrite its own config. If startup fails with a read-only error on this
       # file, see README Troubleshooting.
       - ./hermes/config.yaml:/opt/data/config.yaml:ro
@@ -89,7 +93,7 @@ services:
     depends_on:
       hermes: { condition: service_healthy }
     env_file:
-      - /etc/color-hermes/relay.env         # ACE_RELAY_TOKEN, HERMES_API_KEY (the same Vault label as API_SERVER_KEY)
+      - ${COLOR_HERMES_SECRETS_DIR:-/etc/color-hermes}/relay.env         # ACE_RELAY_TOKEN, HERMES_API_KEY (the same Vault label as API_SERVER_KEY)
     environment:
       ACE_ENGINE_URL: ${ACE_ENGINE_URL:-https://agent-chat-engine-prod.dongpt.workers.dev}
       # REQUIRED. Channel ids this instance may serve (one audience: Hermes memory is shared). Set in compose's .env file next to this file.
