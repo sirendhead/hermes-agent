@@ -9,6 +9,9 @@ repo="$HOME/color-hermes/repo/color/deploy"
 # Apple Silicon VM (vz = Apple Virtualization framework) so every image runs as arm64. Starting an already-running VM is a no-op.
 colima start --arch aarch64 --vm-type vz --cpu 2 --memory 4 --disk 40 --mount-type virtiofs
 
+# VM-local data dir owned by the image UID (a host virtiofs mount does not give container UID 10000 write access). Idempotent.
+colima ssh -- sudo install -d -o 10000 -g 10000 -m 0700 /var/lib/color-hermes/data
+
 cd "$repo"
 docker compose up -d --build
 

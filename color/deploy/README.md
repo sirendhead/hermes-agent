@@ -45,8 +45,8 @@ Hermes bundles these web providers (`plugins/web/*/plugin.yaml`; selected by `we
 **Recommendation: `tavily`.** It is the only listed option that does search and page extract with one key and one host (`api.tavily.com`), which is what the
 egress design needs (the provider reads pages, Hermes never fetches arbitrary sites). To go live: set `web.backend: tavily`, set the allowlist line to
 `^api\.tavily\.com$`, and store the key under the Vault label `TAVILY_API_KEY`. Price, free-tier size and data-retention terms are not in the code: check
-the vendor's current pricing and privacy pages before deciding. If you want zero queries leaving to a third party, the alternative is `searxng` on your own host
-(search only, so extraction is lost). The keyless rings stay off either way (`web.keyless_fallback` and `web.keyless_rescue` are `false`).
+the vendor's current pricing and privacy pages before deciding. `searxng` on your own host does **not** keep queries private: it forwards them to whichever upstream engines it is configured with. If research terms must not leave the
+company at all, no listed provider meets that; do not enable web search. The keyless rings stay off either way (`web.keyless_fallback` and `web.keyless_rescue` are `false`).
 
 ## 1. Prepare the Mac mini (Apple Silicon, macOS)
 
@@ -72,29 +72,29 @@ A dedicated machine: nothing else on it, no personal accounts. Do these once, at
 5. **Automatic security updates** on (Software Update, Automatic updates: install security responses and system files).
 6. **Container runtime, one of:**
    - **Colima (recommended):** open source, runs headless from a LaunchDaemon with no GUI login, one command line to pin the VM size and CPU type. `brew install colima docker docker-compose`
-     (as an admin, once). Its VM uses Apple's Virtualization framework (`--vm-type vz`), so images are native arm64.
+     (as an admin, once; also `brew install docker-buildx` and add `{"cliPluginsExtraDirs": ["/opt/homebrew/lib/docker/cli-plugins"]}` to `/Users/hermes/.docker/config.json`; then, as `hermes`, check `docker compose version` and `docker buildx version` both work before the LaunchDaemon step). Its VM uses Apple's Virtualization framework (`--vm-type vz`), so images are native arm64.
    - **OrbStack:** faster and simpler, but it is a GUI app started from a user session. Starting it at boot without a login is not something we have verified, and
      the usual workaround (automatic login of `hermes`) is incompatible with FileVault. Not recommended here; if you pick it anyway, replace `start-stack.sh`'s `colima start` line and re-test the reboot step of the checklist.
 7. **Directories** (as `hermes`):
    ```bash
-   mkdir -p ~/color-hermes/{data,secrets} && chmod 0700 ~/color-hermes ~/color-hermes/secrets ~/color-hermes/data
+   mkdir -p ~/color-hermes/secrets && chmod 0700 ~/color-hermes ~/color-hermes/secrets
    git clone --branch color-hermes https://github.com/sirendhead/hermes-agent.git ~/color-hermes/repo
    ```
-   The Hermes container runs as UID 10000. On macOS the Colima virtiofs mount maps file ownership to your user, so the data directory is writable without a chown.
-   If Hermes reports a permission error on `/opt/data`, see Troubleshooting.
+   The Hermes container runs as UID 10000 with no capability to chown, so its data directory lives **inside the Colima VM**, pre-created for that UID by
+   `start-stack.sh` (`/var/lib/color-hermes/data`, mode 0700). A host (virtiofs) mount is not used for it. The cost: the data is not directly browsable from macOS.
 8. **compose `.env`** at `~/color-hermes/repo/color/deploy/.env` (not secret):
    ```
-   HERMES_DATA_DIR=/Users/hermes/color-hermes/data
+   HERMES_DATA_DIR=/var/lib/color-hermes/data     # path INSIDE the Colima VM
    COLOR_HERMES_SECRETS_DIR=/Users/hermes/color-hermes/secrets
    ACE_ALLOWED_CHANNEL_IDS=<comma-separated ids, see section 4>
    ```
-9. **Autostart at boot** (admin, once; runs as `hermes`, no GUI login needed):
+9. **Autostart at boot** (admin, once; runs as `hermes`, no GUI login needed). The `hermes` account can edit its own clone, so **do not install the plist from it**: review
+   and install it from an admin-owned checkout at the approved commit (`git clone` as admin into an admin-only directory, `git checkout <approved sha>`):
    ```bash
-   sudo install -m 0644 -o root -g wheel ~hermes/color-hermes/repo/color/deploy/host/macos/dev.color.hermes-stack.plist /Library/LaunchDaemons/
+   sudo install -m 0644 -o root -g wheel <admin-checkout>/color/deploy/host/macos/dev.color.hermes-stack.plist /Library/LaunchDaemons/
    sudo launchctl bootstrap system /Library/LaunchDaemons/dev.color.hermes-stack.plist
    ```
-   `host/macos/start-stack.sh` starts Colima (arm64, 2 CPU, 4 GB, 40 GB disk) and then `docker compose up -d --build`. The LaunchDaemon plist and the script are
-   owned by `hermes`/root, so keep the clone read-only for anyone else. The daemon is the only autostart; do not add login items.
+   `host/macos/start-stack.sh` starts Colima (arm64, 2 CPU, 4 GB, 40 GB disk) and then `docker compose up -d --build`. The installed plist is root-owned; the script it runs executes only as `hermes`, so editing it gains nothing beyond what that account already has. The daemon is the only autostart; do not add login items.
 
 ### Pin the images (once, before the first start)
 
@@ -121,6 +121,8 @@ the commit pinned in `compose.yaml` (`HERMES_COMMIT`); its Dockerfile pins its o
    `start-stack.sh` loads it into the Colima VM only if `nft` exists there (`colima ssh -- sudo apt-get install -y nftables` once). The macOS application firewall
    filters inbound only, so on the Mac the proxy is the single enforced layer. The bridge names in the file (`br-color-int`, `br-color-egr`) are the compose-pinned ones, valid inside the VM too.
    On a Linux VPS, install it as described in the VPS section.
+
+**Plain HTTP through the proxy (accepted for the pilot):** tinyproxy's `ConnectPort 443` limits only CONNECT tunnels. An ordinary `http://` request to an *allowlisted* host on another port would still be forwarded. Hermes and the relay only use HTTPS and the allowlist has three hosts, so this is a narrow residual; a proxy that denies every method but CONNECT would close it (follow-up). Add to the acceptance check: `docker compose exec ace-relay node -e "fetch('http://llm.colorverse.dev:8080/').then(r=>console.log(r.status),e=>console.log('blocked'))"` should fail or be refused; record the result.
 
 **Known limit (accepted for the pilot):** the proxy checks the CONNECT host name and then forwards encrypted bytes, so it cannot see the HTTP host inside the tunnel. A fully compromised container could therefore try to reach another site that shares the same CDN edge IPs as an allowed host. The allowlist still blocks everything else, the box holds no other data, and the bot has no tool that opens connections of its own. Closing this fully needs fixed-upstream gateways that terminate TLS per host; track it as a follow-up before widening the pilot.
 
@@ -175,7 +177,8 @@ Upgrade Hermes: change the commit in `compose.yaml` (`HERMES_COMMIT` default) th
 |---|---|
 | Stop the bot now | ACE Console, External bots, **Revoke** (clears the token hash and drops live sockets; `/open` answers 401 from then on). Then `docker compose down` on the Mac. |
 | Token leaked or box suspected | **Rotate connection token** in the console (the old token and live sockets die at once), store the new one in Vault as `ACE_RELAY_TOKEN`, re-run `push-secrets.cjs relay`, `docker compose up -d --force-recreate ace-relay`. |
-| LLM gateway key or search key leaked | Revoke or rotate the gateway key on color-llm (the subscription token is not on this box), update its Vault label, re-run `push-secrets.cjs hermes`, `docker compose up -d --force-recreate hermes`. |
+| LLM gateway key leaked | Revoke or rotate that key on color-llm (the subscription token is not on this box), update `HERMES_COLORLLM_KEY` in Vault, re-run `push-secrets.cjs hermes`, `docker compose up -d --force-recreate hermes`. |
+| Search key leaked | Revoke it **at the search provider**, create a new one, update its Vault label, re-run `push-secrets.cjs hermes`, `docker compose up -d --force-recreate hermes`. |
 | Shared Hermes API key (`HERMES_API_SERVER_KEY`) | Generate a new value in Vault, then re-run **both** `push-secrets.cjs relay` and `push-secrets.cjs hermes` and `docker compose up -d --force-recreate hermes ace-relay`. Updating only one side makes every relay request fail with 401. |
 | Box compromised | Revoke the bot, wipe the Mac (erase all content and settings), rotate every label above. The box holds nothing else. |
 
@@ -221,7 +224,7 @@ Same `compose.yaml`, same config. Differences:
 ## Troubleshooting
 
 - **hermes fails on the read-only `config.yaml` or `.env` mount** (a write or chown error naming `/opt/data/config.yaml` or `/opt/data/.env`). Do **not** make either file writable by the Hermes user: that lets the runtime replace its own policy. Stop, keep the box offline, and report the exact error in the PR so the image or config can be fixed instead.
-- **hermes cannot write `/opt/data` (permission denied) on the Mac.** Check `HERMES_DATA_DIR` exists and is owned by `hermes` with mode 0700, and that Colima started with `--mount-type virtiofs` (the LaunchDaemon script does). If it still fails, set `HERMES_DATA_DIR` to a path inside the Colima VM instead of a host mount (a named docker volume), at the cost of losing easy host access to the data.
+- **hermes cannot write `/opt/data` (permission denied) on the Mac.** Check inside the VM: `colima ssh -- ls -ldn /var/lib/color-hermes/data` must show owner `10000 10000`, mode 0700, and `HERMES_DATA_DIR` must be that VM path (not a macOS path).
 - **hermes will not start non-root (s6 / read-only fs error).** The image's supported non-root start is `user: 10000:10000` (its own `hermes` user) with a pre-owned
   data directory, as configured. If your build still needs root for s6, make the smallest change and re-test: remove `user:` and `no-new-privileges` from the `hermes`
   service, keep `cap_drop: [ALL]` and add back only `CHOWN, SETUID, SETGID, DAC_OVERRIDE, FOWNER`, keep `HERMES_UID/HERMES_GID`. For a "read-only file system" error
