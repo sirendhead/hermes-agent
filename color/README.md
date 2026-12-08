@@ -1,8 +1,11 @@
 # Color overlay for the Hermes Agent fork
 
-This fork exists to **learn patterns** from NousResearch/Hermes-Agent (operator decision
-2026-08-11, reaffirmed 2026-12-08). Nothing here runs Hermes for Color. The fork has to stay
-current with upstream without letting upstream code act on this repository.
+This fork began as a place to **learn patterns** from NousResearch/Hermes-Agent (operator decision
+2026-08-11). **Decision change, 2026-12-08 (ace-desktop#1339):** Hermes may run as an ACE external bot, but
+**only on one dedicated VPS**, over the `socket_relay` transport (the box dials out; no inbound port), as a research
+and memory assistant with no shell and no file-write tools. It still never runs on a machine that holds secrets
+(developer machines, shared servers). The fork has to stay current with upstream without letting upstream code act
+on this repository.
 
 ## What Color owns
 
@@ -13,10 +16,17 @@ Only two paths. They are never imported from upstream:
   run code from a pull request with a write token (for example `ci.yaml` runs the PR's
   `scripts/ci/classify_changes.py`), and the sync opens pull requests, so they must not exist here.
   Do not add them back.
-- `color/`: this README, `ci/scan_sync_diff.py` (the IOC check) and `UPSTREAM` (the last imported
+- `color/`: this README, `ci/scan_sync_diff.py` (the IOC check), `ace-relay/` and `deploy/` (below) and `UPSTREAM` (the last imported
   upstream commit and tag, written by the sync). Its first value is the baseline: the last
   upstream `main` commit the old auto-merge brought in (2026-12-07). Every import must descend
   from the commit recorded there.
+
+  - `color/ace-relay/`: the adapter between ACE's `socket_relay` WebSocket and Hermes' OpenAI-compatible
+    `api_server`. Node 22, no runtime dependencies, tests against a mock relay and a mock Hermes
+    (`cd color/ace-relay && npm test`; Hermes is never started by the tests).
+  - `color/deploy/`: the VPS kit. `compose.yaml` (Hermes pinned to a commit, api_server only, plus the adapter and an egress
+    proxy), the locked `hermes/config.yaml`, the egress allowlist and nftables backstop, `.env.example` (names only), and
+    `README.md`, the operator runbook (bootstrap, registration, secrets from Vault labels, revoke, pilot checklist).
 
 After the first gated import, every other path equals upstream at the commit named in
 `color/UPSTREAM`. Do not edit upstream
@@ -63,6 +73,6 @@ If the reviewer accepts it, an admin merges past the failed gate and writes why 
 - `color-hermes` is protected: PR required, code-owner review (stale approvals dismissed, the most
   recent push must be approved), the `color/security-gate` status (source: GitHub Actions)
   required, no force-push. `main` and `upstream-main` are frozen (the old mirror is not updated any more).
-- Do not run Hermes from this checkout on a machine that holds secrets. Its defaults are unsafe
+- Run Hermes only through `color/deploy` on the dedicated VPS. Do not run Hermes from this checkout on a machine that holds secrets. Its defaults are unsafe
   for shared use: local terminal backend, `smart` approvals, in-process plugins, adoption of
   external logins, lazy installs, a non-strict gateway.
