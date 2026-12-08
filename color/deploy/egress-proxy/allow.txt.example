@@ -1,0 +1,7 @@
+# Copy to allow.txt and replace the two REPLACE lines. One extended regex per line, anchored.
+# The ACE engine host (prod). Add a line for a staging engine only while testing against it.
+^agent-chat-engine-prod\.dongpt\.workers\.dev$
+# The LLM provider host of model.base_url in hermes/config.yaml, for example ^api\.example-llm\.com$
+^REPLACE_LLM_HOST$
+# The search provider host of web.backend in hermes/config.yaml, for example ^api\.tavily\.com$
+^REPLACE_SEARCH_HOST$

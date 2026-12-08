@@ -1,0 +1,128 @@
+# Hermes Agent as an ACE external bot over socket_relay (ace-desktop#1339).
+# Runs ONLY on the dedicated VPS. Never run this on a machine that holds secrets.
+#
+#   egress-proxy  the only container with a route out; allowlist = LLM host, search host, ACE engine host
+#   hermes        api_server platform only, internal network, no published ports, locked config
+#   ace-relay     dials out to ACE (WSS), calls hermes over the internal network
+#
+# Secrets are NOT in this file or in the repo: /etc/color-hermes/{relay,hermes}.env (root:root 0600), see README.md.
+name: color-hermes
+
+x-hardening: &hardening
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  restart: unless-stopped
+  logging:
+    driver: json-file
+    options: { max-size: "10m", max-file: "5" }
+
+services:
+  egress-proxy:
+    <<: *hardening
+    build: ./egress-proxy
+    image: color-hermes/egress-proxy:local
+    volumes:
+      - ./egress-proxy/allow.txt:/etc/tinyproxy/allow.txt:ro   # copy from allow.txt.example and fill the two hosts
+    tmpfs: ["/tmp:size=16m,noexec,nosuid"]
+    networks:
+      internal: { ipv4_address: 172.30.0.2 }
+      egress: { ipv4_address: 172.31.0.2 }
+    mem_limit: 128m
+    cpus: 0.5
+    pids_limit: 64
+
+  # One-shot: put the locked config in place on every start (resets any runtime drift).
+  hermes-config:
+    image: &hermes_image color-hermes/hermes-agent:pinned
+    build:
+      # Pinned to a full commit of the fork; bump it deliberately (README, "Upgrade Hermes").
+      context: https://github.com/sirendhead/hermes-agent.git#${HERMES_COMMIT:-7db01daadef2d852a35d45dff6310b80062e9f78}
+    user: "10000:10000"
+    entrypoint: ["/bin/cp", "/opt/seed/config.yaml", "/opt/data/config.yaml"]
+    command: []
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    volumes:
+      - ./hermes/config.yaml:/opt/seed/config.yaml:ro
+      - /srv/color-hermes/data:/opt/data
+    network_mode: none
+    restart: "no"
+
+  hermes:
+    <<: *hardening
+    image: *hermes_image
+    depends_on:
+      hermes-config: { condition: service_completed_successfully }
+      egress-proxy: { condition: service_started }
+    # 10000 is the image's own `hermes` user, the one value the image accepts for a non-root start.
+    # If s6 refuses to start non-root on your build, see README "Troubleshooting" for the documented fallback.
+    user: "10000:10000"
+    command: ["gateway", "run"]
+    env_file:
+      - /etc/color-hermes/hermes.env        # API_SERVER_KEY, HERMES_MODEL_API_KEY, <search provider key>
+    environment:
+      HERMES_UID: "10000"
+      HERMES_GID: "10000"
+      HERMES_HOME: /opt/data
+      # api_server is the only platform: no other platform token exists in hermes.env.
+      API_SERVER_ENABLED: "true"
+      API_SERVER_HOST: 0.0.0.0              # bound inside the container; the network is internal and nothing is published
+      API_SERVER_PORT: "8642"
+      API_SERVER_MODEL_NAME: hermes-agent
+      HERMES_DASHBOARD: "0"
+      HTTPS_PROXY: http://egress-proxy:8888
+      HTTP_PROXY: http://egress-proxy:8888
+      NO_PROXY: localhost,127.0.0.1,egress-proxy,ace-relay
+    volumes:
+      - /srv/color-hermes/data:/opt/data
+    tmpfs:
+      - /tmp:size=256m,noexec,nosuid
+      - /run:size=64m,exec,nosuid
+    networks: [internal]
+    mem_limit: 2g
+    cpus: 1.5
+    pids_limit: 512
+    ulimits: { nofile: { soft: 4096, hard: 8192 } }
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8642/health', timeout=4).status == 200 else 1)"]
+      interval: 30s
+      timeout: 6s
+      start_period: 120s
+      retries: 3
+
+  ace-relay:
+    <<: *hardening
+    build: ../ace-relay
+    image: color-hermes/ace-relay:local
+    depends_on:
+      hermes: { condition: service_healthy }
+    env_file:
+      - /etc/color-hermes/relay.env         # ACE_RELAY_TOKEN, HERMES_API_KEY (the same Vault label as API_SERVER_KEY)
+    environment:
+      ACE_ENGINE_URL: ${ACE_ENGINE_URL:-https://agent-chat-engine-prod.dongpt.workers.dev}
+      HERMES_API_URL: http://hermes:8642
+      HERMES_MODEL: hermes-agent
+      LOG_LEVEL: info
+      NODE_USE_ENV_PROXY: "1"
+      HTTPS_PROXY: http://egress-proxy:8888
+      NO_PROXY: localhost,127.0.0.1,hermes,egress-proxy
+    tmpfs: ["/tmp:size=8m,noexec,nosuid"]
+    networks: [internal]
+    mem_limit: 256m
+    cpus: 0.5
+    pids_limit: 128
+
+networks:
+  # internal: Docker adds no route out of this network. hermes and ace-relay can reach each other and the proxy only.
+  internal:
+    driver: bridge
+    internal: true
+    driver_opts: { com.docker.network.bridge.name: br-color-int }
+    ipam: { config: [{ subnet: 172.30.0.0/24 }] }
+  # egress: only the proxy joins it.
+  egress:
+    driver: bridge
+    driver_opts: { com.docker.network.bridge.name: br-color-egr }
+    ipam: { config: [{ subnet: 172.31.0.0/24 }] }
