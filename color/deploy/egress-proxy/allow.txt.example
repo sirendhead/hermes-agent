@@ -1,0 +1,7 @@
+# Copy to allow.txt and review the lines. One extended regex per line, anchored.
+# The ACE engine host (prod). Add a line for a staging engine only while testing against it.
+^agent-chat-engine-prod\.dongpt\.workers\.dev$
+# The color-llm gateway (model.base_url and fallback_providers[].base_url in hermes/config.yaml).
+^llm\.colorverse\.dev$
+# Tavily (web.backend: tavily in hermes/config.yaml).
+^api.tavily.com$

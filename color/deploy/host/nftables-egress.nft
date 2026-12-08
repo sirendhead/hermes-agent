@@ -1,0 +1,31 @@
+#!/usr/sbin/nft -f
+# Host-level backstop for the egress plan (the proxy is the primary control). Load AFTER docker has started:
+#   sudo nft -f /etc/nftables.d/color-hermes-egress.nft
+# Linux VPS, or inside the Colima VM on the Mac mini (host/macos/start-stack.sh loads it there if nft exists).
+# Persist it by including it from /etc/nftables.conf and ordering nftables.service after docker.service.
+#
+# Bridges are fixed in compose.yaml: br-color-int (internal, 172.30.0.0/24) and br-color-egr (egress, 172.31.0.0/24).
+# The proxy is 172.31.0.2 on the egress bridge. Priority -10 runs before Docker's own forward rules, so a drop here is final.
+table inet color_hermes_egress
+delete table inet color_hermes_egress
+
+table inet color_hermes_egress {
+  chain forward {
+    type filter hook forward priority -10; policy accept;
+
+    # Never let a compose container reach private ranges, link-local (cloud metadata) or loopback.
+    iifname "br-color-egr" ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 100.64.0.0/10, 127.0.0.0/8 } drop
+
+    # The egress bridge: only the proxy, only TCP 443 to the internet, plus DNS.
+    iifname "br-color-egr" ip saddr 172.31.0.2 tcp dport 443 accept
+    iifname "br-color-egr" ip saddr 172.31.0.2 udp dport 53 accept
+    iifname "br-color-egr" ip saddr 172.31.0.2 tcp dport 53 accept
+    iifname "br-color-egr" drop
+
+    # The internal bridge: containers talk to each other only; nothing is forwarded in or out.
+    iifname "br-color-int" oifname "br-color-int" accept
+    iifname "br-color-int" drop
+    oifname "br-color-int" ct state established,related accept
+    oifname "br-color-int" drop
+  }
+}

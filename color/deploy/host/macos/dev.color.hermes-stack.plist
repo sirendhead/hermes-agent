@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Install as root-owned /Library/LaunchDaemons/dev.color.hermes-stack.plist (0644 root:wheel). A LaunchDaemon starts at boot,
+     before any login, which is what a headless Mac mini with FileVault needs; UserName makes the process run as `hermes`. -->
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>dev.color.hermes-stack</string>
+  <key>UserName</key><string>hermes</string>
+  <key>GroupName</key><string>staff</string>
+  <key>ProgramArguments</key>
+  <array><string>/Users/hermes/color-hermes/repo/color/deploy/host/macos/start-stack.sh</string></array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+  <key>ThrottleInterval</key><integer>60</integer>
+  <key>StandardOutPath</key><string>/Users/hermes/color-hermes/stack.log</string>
+  <key>StandardErrorPath</key><string>/Users/hermes/color-hermes/stack.log</string>
+</dict>
+</plist>

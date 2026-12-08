@@ -1,0 +1,134 @@
+# Locked Hermes config for the ACE research + memory bot (ace-desktop#1339).
+# Copied over /opt/data/config.yaml on every `docker compose up` (service hermes-config), so drift is reset.
+# Key names and defaults are from hermes_cli/config_defaults.py at the pinned commit; line numbers cite that file.
+#
+# CORRECTION to the issue text: `approvals.mode: deny` is NOT a valid value. The only modes are
+# manual | smart | off (approval/context.py:310, _VALID_MODES); an unknown value logs a warning and falls back to
+# `manual`. The real denial comes from three things together: (1) there is no terminal/file/code toolset to
+# approve, (2) mode manual never auto-approves, (3) `unattended_mode: deny` blocks instantly on api_server, which
+# has no approval channel (config_defaults.py:1604-1606, :1625).
+
+# --- Model: the operator fills the placeholders. The key is read from HERMES_MODEL_API_KEY (env, via config_secret_refs.py).
+_config_version: 57                   # config_defaults.py:2663; matches the pinned commit so no migration tries to rewrite this read-only file
+
+# --- Model: the color-llm gateway (LiteLLM, OpenAI-compatible) with a scoped, budgeted gateway key. The subscription OAuth token
+# stays on the gateway; this box only ever holds the gateway key (Vault label COLORLLM_HERMES_AGENT_ACE_BOT_PROD, written to the env var HERMES_COLORLLM_KEY).
+# Keys (config_defaults.py:23 "model"; cli-config.yaml.example:78-124): provider "custom" = any other OpenAI-compatible endpoint (:107-109),
+# default = model name, base_url = endpoint, api_key = ${ENV} reference expanded at load time (hermes_cli/config_secret_refs.py:1-12).
+model:
+  provider: custom
+  default: claude-sub/sonnet
+  base_url: https://llm.colorverse.dev/v1     # host must be on the egress allowlist (egress-proxy/allow.txt)
+  api_key: ${HERMES_COLORLLM_KEY}
+
+# Fallback model on the same gateway (config_defaults.py:25 fallback_providers; entry format in
+# website/docs/user-guide/features/fallback-providers.md:123-132: provider custom + base_url + key_env = env var NAME).
+fallback_providers:
+  - provider: custom
+    model: claude-sub/haiku
+    base_url: https://llm.colorverse.dev/v1
+    key_env: HERMES_COLORLLM_KEY
+
+# --- Tools: allowlist, not denylist (config_defaults.py:31 toolsets; tools/toolsets.py:973 _get_platform_tools)
+# Only web research and built-in memory. No terminal, file, code execution, browser, delegation, cron, skills
+# (skill_manage writes files), connectors, media tools, and NO session_search: it reads transcripts of every session in the
+# profile (tools/session_search_tool.py:783,830), so a channel member could pull in another channel's or a DM's conversation.
+toolsets: [web, memory]
+platform_toolsets:
+  api_server: [web, memory]
+agent:
+  # Belt and braces: runs LAST in _get_platform_tools (tools/toolsets.py:1041) and overrides everything above. (config_defaults.py:267)
+  disabled_toolsets:
+    - session_search
+    - terminal
+    - file
+    - code_execution
+    - browser
+    - delegation
+    - cronjob
+    - computer_use
+    - skills
+    - kanban
+    - connections
+    - discord
+    - discord_admin
+    - clarify
+    - todo
+    - vision
+    - video
+    - image_gen
+    - video_gen
+    - x_search
+    - tts
+    - stt
+  max_turns: 12                       # config_defaults.py:67 (iteration budget per request)
+
+# --- Terminal backend: even if the terminal toolset were re-enabled by mistake, nothing runs on the host. (config_defaults.py:285-292)
+terminal:
+  backend: local                      # kept 'local' only because the tool is disabled; the container has no secrets besides its own env
+  cwd: /tmp                           # the default workspace is HERMES_HOME (/opt/data); point it at the empty tmpfs instead
+
+# --- Approvals (config_defaults.py:1609-1650; mode :1620, unattended_mode :1625): never auto-approve, never wait for a human that cannot answer.
+approvals:
+  mode: manual
+  cron_mode: deny
+  single_query_mode: deny
+  unattended_mode: deny
+  deny: ["*"]                         # every terminal command pattern is blocked even under off/--yolo (approvals.deny, :1634)
+command_allowlist: []                 # config_defaults.py:1645
+quick_commands: {}                    # config_defaults.py:1647
+hooks: {}                             # config_defaults.py:1688 (no shell hooks)
+hooks_auto_accept: false              # config_defaults.py:1692
+
+# --- Plugins run in a separate host process, never inside Hermes; no auto-apply (config_defaults.py:1655-1683; isolation :1677, auto_apply :1671, check hours :1668)
+plugins:
+  isolation: host
+  auto_apply: false
+  auto_update_check_hours: 0
+
+# --- MCP: none. A server here would be a tool surface the egress list does not cover. (config.py:948 mcp_servers)
+mcp_servers: {}
+
+# --- Logins and installs (config_defaults.py:1696-1740; adopt_external_logins :1702, allow_lazy_installs :1739, allow_private_urls :1712)
+auth:
+  adopt_external_logins: false        # never borrow ~/.codex or ~/.claude logins (the box has none anyway)
+security:
+  allow_lazy_installs: false          # no pip installs at runtime
+  allow_private_urls: false           # no fetches of private IPs (SSRF guard)
+  redact_secrets: true
+
+# --- Web: use ONE keyed provider for search AND extract, so pages are read by the provider and not fetched by Hermes.
+# The egress list allows only that provider's host; a direct page fetch would be refused by the proxy.
+web:
+  backend: tavily                     # plugins/web/tavily/plugin.yaml:6-7 (provides_web_providers: tavily); key env TAVILY_API_KEY (plugins/web/tavily/provider.py:3), host api.tavily.com (provider.py:44)
+  keyless_fallback: false             # config_defaults.py:389 (the free-tier ring would call other hosts)
+  keyless_rescue: false               # config_defaults.py:393
+
+# --- Memory: built-in only (config_defaults.py:1259-1272). Writes are unattended, so no approval prompt.
+# MEMORY.md and USER.md live in ONE store per HERMES_HOME and are loaded into every later system prompt (tools/memory_tool.py:40,
+# memory_tool_store.py:257,308). They are NOT scoped per ACE channel. One instance therefore serves ONE audience: the relay refuses
+# channels that are not in ACE_ALLOWED_CHANNEL_IDS. To run without shared memory set memory_enabled and user_profile_enabled to false.
+memory:
+  memory_enabled: true
+  user_profile_enabled: true
+  write_approval: false
+  provider: ""
+
+# --- Gateway: strict media delivery stops the agent from sending host files (config_defaults.py:2169).
+gateway:
+  strict: true
+  api_server:
+    max_concurrent_runs: 4            # config_defaults.py:2187
+
+# --- Phone-home off (config_defaults.py:2293 updates.check, :2274-2282 telemetry.shared_metrics)
+updates:
+  check: false
+telemetry:
+  shared_metrics:
+    enabled: false
+    send: false
+
+# --- Housekeeping
+sessions:
+  auto_prune: true                    # config_defaults.py:2223-2225
+  retention_days: 90
