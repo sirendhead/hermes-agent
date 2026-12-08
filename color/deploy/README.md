@@ -19,8 +19,8 @@ The same `compose.yaml` runs on the Mac mini and on a Linux VPS. The macOS piece
    `feature_disabled` and `/connections/open` returns 404. Do the engine item of ace-desktop#1339 first
    (flag on, migration 0274 and the `EXTERNAL_RELAY` Durable Object binding verified in prod).
 2. Vault labels (labels only, never values in chat): `ACE_RELAY_TOKEN` (created at registration, step 4),
-   `HERMES_API_SERVER_KEY` (generate: `openssl rand -hex 32`, at least 16 characters), `HERMES_COLORLLM_KEY`, and `HERMES_TAVILY_KEY` (the operator creates the Tavily key in their own Tavily account and stores it in Vault, never in chat).
-3. **`HERMES_COLORLLM_KEY` is a gateway key, not the subscription token.** Mint it with the color-llm key tooling (`colorllm-onboard`): scoped to the two models
+   `HERMES_API_SERVER_KEY` (generate: `openssl rand -hex 32`, at least 16 characters), `COLORLLM_HERMES_AGENT_ACE_BOT_PROD`, and `TAVILY_API_KEY_HERMES` (the operator creates the Tavily key in their own Tavily account and stores it in Vault, never in chat).
+3. **`COLORLLM_HERMES_AGENT_ACE_BOT_PROD` is a gateway key, not the subscription token.** Mint it with the color-llm key tooling (`colorllm-onboard`): scoped to the two models
    `claude-sub/sonnet` and `claude-sub/haiku`, with a monthly spend budget and an alert, and nothing else. The Claude subscription OAuth token stays on the gateway and
    must never be copied to this machine; `auth.adopt_external_logins` is `false` in `hermes/config.yaml` and the box has no `~/.claude` or `~/.codex` login to adopt anyway.
 4. Search is Tavily (next section): `web.backend` and the allowlist are already set; no placeholders remain.
@@ -42,7 +42,7 @@ Hermes bundles these web providers (`plugins/web/*/plugin.yaml`; selected by `we
 | `keenable` | yes | yes | `KEENABLE_API_KEY` (optional, `keenable/provider.py:3`) | Keyless free tier is part of the default rotation, which `web.keyless_*: false` turns off. |
 | `xai`, `openai-native` | yes | no | OAuth or `XAI_API_KEY` | Need a second login or the Codex transport; not suited to a locked box. |
 
-**Decision (operator, 2026-12-08): `tavily`.** The operator creates the Tavily API key in their own Tavily account and stores it in Color Vault under the label `HERMES_TAVILY_KEY`: never in chat, a ticket or the repo. `push-secrets.cjs hermes` writes it to `hermes.env` as `TAVILY_API_KEY`, the name Hermes reads. Already set: `web.backend: tavily` (`plugins/web/tavily/plugin.yaml:6-7`) and the allowlist line `^api.tavily.com$`.
+**Decision (operator, 2026-12-08): `tavily`.** The operator creates the Tavily API key in their own Tavily account and stores it in Color Vault under the label `TAVILY_API_KEY_HERMES`: never in chat, a ticket or the repo. `push-secrets.cjs hermes` writes it to `hermes.env` as `TAVILY_API_KEY`, the name Hermes reads. Already set: `web.backend: tavily` (`plugins/web/tavily/plugin.yaml:6-7`) and the allowlist line `^api.tavily.com$`.
 
 Why Tavily: it is the only listed option that does search and page extract with one key and one host (`api.tavily.com`), which is what the
 egress design needs (the provider reads pages, Hermes never fetches arbitrary sites). Price, free-tier size and data-retention terms are not in the code: check
@@ -140,7 +140,7 @@ vault_exec ... node color/deploy/host/push-secrets.cjs hermes | ssh hermes@MAC C
 ```
 
 `HERMES_API_SERVER_KEY` fills both `API_SERVER_KEY` (hermes.env) and `HERMES_API_KEY` (relay.env), so they cannot differ.
-`install-secrets.sh` accepts only the allowlisted names (including `HERMES_COLORLLM_KEY`) and never echoes a value. `.env.example` lists the variable names.
+`install-secrets.sh` accepts only the allowlisted names (including `HERMES_COLORLLM_KEY`, which `push-secrets.cjs` fills from the Vault label `COLORLLM_HERMES_AGENT_ACE_BOT_PROD`) and never echoes a value. `.env.example` lists the variable names.
 
 ## 4. Register the bot in ACE (admin, after the engine flag is on)
 
@@ -177,7 +177,7 @@ Upgrade Hermes: change the commit in `compose.yaml` (`HERMES_COMMIT` default) th
 |---|---|
 | Stop the bot now | ACE Console, External bots, **Revoke** (clears the token hash and drops live sockets; `/open` answers 401 from then on). Then `docker compose down` on the Mac. |
 | Token leaked or box suspected | **Rotate connection token** in the console (the old token and live sockets die at once), store the new one in Vault as `ACE_RELAY_TOKEN`, re-run `push-secrets.cjs relay`, `docker compose up -d --force-recreate ace-relay`. |
-| LLM gateway key leaked | Revoke or rotate that key on color-llm (the subscription token is not on this box), update `HERMES_COLORLLM_KEY` in Vault, re-run `push-secrets.cjs hermes`, `docker compose up -d --force-recreate hermes`. |
+| LLM gateway key leaked | Revoke or rotate that key on color-llm (the subscription token is not on this box), update `COLORLLM_HERMES_AGENT_ACE_BOT_PROD` in Vault, re-run `push-secrets.cjs hermes`, `docker compose up -d --force-recreate hermes`. |
 | Search key leaked | Revoke it **at the search provider**, create a new one, update its Vault label, re-run `push-secrets.cjs hermes`, `docker compose up -d --force-recreate hermes`. |
 | Shared Hermes API key (`HERMES_API_SERVER_KEY`) | Generate a new value in Vault, then re-run **both** `push-secrets.cjs relay` and `push-secrets.cjs hermes` and `docker compose up -d --force-recreate hermes ace-relay`. Updating only one side makes every relay request fail with 401. |
 | Box compromised | Revoke the bot, wipe the Mac (erase all content and settings), rotate every label above. The box holds nothing else. |
@@ -192,7 +192,7 @@ Upgrade Hermes: change the commit in `compose.yaml` (`HERMES_COMMIT` default) th
 - [ ] **Routine:** a scheduled task with a text prompt addressed to the bot runs once and posts its reply.
 - [ ] **Negative checks:** ask it to run a command or write a file; it declines (no such tool). A non-admin cannot attach it (`admin_only`). A mention from a channel not in `ACE_ALLOWED_CHANNEL_IDS` gets the refusal. A message containing `@file:/opt/data/config.yaml` does not echo any file content.
 - [ ] **Egress:** the verify command in section 2 is refused; `docker compose logs egress-proxy` shows only the allowed hosts (ACE, `llm.colorverse.dev`, the search host).
-- [ ] **Gateway:** color-llm spend for the `HERMES_COLORLLM_KEY` key shows requests only on `claude-sub/sonnet` or `claude-sub/haiku`, within its budget.
+- [ ] **Gateway:** color-llm spend for the `COLORLLM_HERMES_AGENT_ACE_BOT_PROD` key shows requests only on `claude-sub/sonnet` or `claude-sub/haiku`, within its budget.
 - [ ] **Revoke:** revoke in the console; readiness becomes `disabled`, the relay logs `open_failed` with 401 and retries slowly, and no new run reaches the box.
 
 ## What the adapter guarantees (code: `color/ace-relay`)

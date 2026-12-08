@@ -12,7 +12,7 @@
 _config_version: 57                   # config_defaults.py:2663; matches the pinned commit so no migration tries to rewrite this read-only file
 
 # --- Model: the color-llm gateway (LiteLLM, OpenAI-compatible) with a scoped, budgeted gateway key. The subscription OAuth token
-# stays on the gateway; this box only ever holds the gateway key (Vault label HERMES_COLORLLM_KEY).
+# stays on the gateway; this box only ever holds the gateway key (Vault label COLORLLM_HERMES_AGENT_ACE_BOT_PROD, written to the env var HERMES_COLORLLM_KEY).
 # Keys (config_defaults.py:23 "model"; cli-config.yaml.example:78-124): provider "custom" = any other OpenAI-compatible endpoint (:107-109),
 # default = model name, base_url = endpoint, api_key = ${ENV} reference expanded at load time (hermes_cli/config_secret_refs.py:1-12).
 model:
