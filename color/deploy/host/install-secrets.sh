@@ -17,7 +17,10 @@ case "$target" in
   hermes) allowed="^(API_SERVER_KEY|HERMES_COLORLLM_KEY|$search)\$" ;;
   *) echo "usage: $0 <bot-id> relay|hermes" >&2; exit 2 ;;
 esac
+# Never follow a symlink: a linked bot dir could point at another bot's secrets.
+[ ! -L "$root" ] && [ ! -L "$dir" ] || { echo "refusing: $root or $dir is a symlink" >&2; exit 1; }
 mkdir -p "$dir"; chmod 0700 "$root" "$dir"
+[ ! -L "$dir/$target.env" ] || { echo "refusing: $dir/$target.env is a symlink" >&2; exit 1; }
 tmp="$(mktemp "$dir/.new.XXXXXX")"
 trap 'rm -f "$tmp"' EXIT
 n=0

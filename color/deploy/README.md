@@ -85,12 +85,16 @@ A dedicated machine: nothing else on it, no personal accounts. Do these once, at
    `start-stack.sh` (`/var/lib/color-hermes/bots/<bot-id>`, mode 0700). A host (virtiofs) mount is not used for it. The cost: the data is not directly browsable from macOS.
 8. **Host `.env`** at `~/color-hermes/repo/color/deploy/.env` (not secret; shared by every bot):
    ```
-   HERMES_DATA_ROOT=/var/lib/color-hermes/bots          # path INSIDE the Colima VM; each bot gets <root>/<bot-id>
+   # path INSIDE the Colima VM; each bot gets <root>/<bot-id>
+   HERMES_DATA_ROOT=/var/lib/color-hermes/bots
    COLOR_HERMES_SECRETS_ROOT=/Users/hermes/color-hermes/secrets
    ACE_ENGINE_URL=https://studio.colorverse.dev
-   COLIMA_CPU=4                                         # VM size (start-stack.sh); default 4 CPU / 8 GB = about 3 bots
+   # VM size (start-stack.sh); default 4 CPU / 8 GB = about 3 bots
+   COLIMA_CPU=4
    COLIMA_MEMORY=8
    ```
+   The format is strict (`host/bot.sh` reads it, not compose): one `KEY=value` per line, no quotes, no comment after a value, and only these keys plus an
+   optional `HERMES_COMMIT` (a full 40-hex commit). Any other line makes `bot.sh` refuse to run.
    Each bot then gets a folder `bots/<bot-id>/` (section "Bots").
 9. **Autostart at boot** (admin, once; runs as `hermes`, no GUI login needed). The `hermes` account can edit its own clone, so **do not install the plist from it**: review
    and install it from an admin-owned checkout at the approved commit (`git clone` as admin into an admin-only directory, `git checkout <approved sha>`):
@@ -142,8 +146,8 @@ vault_exec ... node color/deploy/host/push-secrets.cjs <bot-id> relay  | ssh her
 vault_exec ... node color/deploy/host/push-secrets.cjs <bot-id> hermes | ssh hermes@MAC COLOR_HERMES_SECRETS_ROOT=/Users/hermes/color-hermes/secrets /Users/hermes/color-hermes/repo/color/deploy/host/install-secrets.sh <bot-id> hermes
 ```
 
-Vault labels per bot (`<BOT>` = the id upper-cased, `-` as `_`): `ACE_RELAY_TOKEN_<BOT>`, `HERMES_API_SERVER_KEY_<BOT>`, `COLORLLM_HERMES_<BOT>_PROD`; the search key
-`TAVILY_API_KEY_HERMES` is shared. The first bot, `pilot`, keeps its original labels (`ACE_RELAY_TOKEN`, `HERMES_API_SERVER_KEY`, `COLORLLM_HERMES_AGENT_ACE_BOT_PROD`).
+Vault labels per bot (`<BOT>` = the id upper-cased, `-` as `_`): `ACE_RELAY_TOKEN_<BOT>`, `HERMES_API_SERVER_KEY_<BOT>`, `COLORLLM_HERMES_BOT_<BOT>_PROD`; the search key
+`TAVILY_API_KEY_HERMES` is shared unless `TAVILY_API_KEY_HERMES_<BOT>` exists. The first bot, `pilot`, keeps its original labels (`ACE_RELAY_TOKEN`, `HERMES_API_SERVER_KEY`, `COLORLLM_HERMES_AGENT_ACE_BOT_PROD`).
 The API-server label fills both `API_SERVER_KEY` (hermes.env) and `HERMES_API_KEY` (relay.env), so they cannot differ.
 `install-secrets.sh` accepts only the allowlisted names and never echoes a value. Tests: `node --test color/deploy/host/test/deploy-scripts.test.cjs`.
 
@@ -151,7 +155,7 @@ The API-server label fills both `API_SERVER_KEY` (hermes.env) and `HERMES_API_KE
 
 1. Console, Apps, **External bots**, Register. Name for example `Hermes Research`, provider `hermes`, transport **`socket_relay`**,
    availability **`admin_only`**. (The engine default for a new bot is `open`: set `admin_only` explicitly.) Do not enter an endpoint URL: a relay bot has none.
-2. Copy the **`xsck_` connection token** shown once into Vault as label `ACE_RELAY_TOKEN_<BOT>`. Do **not** paste it into chat, a ticket or a file in the repo.
+2. Copy the **`xsck_` connection token** shown once into Vault as label `ACE_RELAY_TOKEN_<BOT>` (bot `pilot`: `ACE_RELAY_TOKEN`). Do **not** paste it into chat, a ticket or a file in the repo.
    It is stored hashed and is never shown again; if lost, use **Rotate connection token** (this drops the live sockets).
 3. Attach the bot to the pilot channel and open a DM with it (system admins only, because of `admin_only`).
 4. **Allowlist the channels.** Hermes' built-in memory is one store for the whole instance (not per channel), and it is loaded into later replies. So **one instance serves one audience**.
@@ -168,12 +172,14 @@ secrets dir, gateway key and persona. Bots cannot reach each other and never sha
 The image is built once and shared; `allow.txt` and the locked `hermes/config.yaml` are shared too.
 
 `bots/<bot-id>/` (git-ignored; copy `bots/_example/`):
-- `bot.env`: `BOT_SLOT` (1-250, unique on the host; it picks the bot's subnets) and `ACE_ALLOWED_CHANNEL_IDS`.
+- `bot.env`: exactly two keys, `BOT_SLOT` (1-250, no leading zero, unique on the host; it picks the bot's subnets) and `ACE_ALLOWED_CHANNEL_IDS`.
+  `bot.sh` refuses any other key, so a bot file cannot redirect data, secrets, the project name, the image commit or another bot's channels.
+- Never run plain `docker compose config` (it prints the resolved secrets); `bot.sh` refuses `config` without `--quiet`.
 - `SOUL.md`: the persona (who the bot is, how it answers), mounted read-only, at most 16 KB. It must be your own text: Hermes seeds its default only over a missing or legacy-template file.
 
 **Add a bot** (id: a-z, 0-9, `-`, at most 24 characters):
 1. ACE Console: register a `socket_relay` bot, `admin_only`; store its `xsck_` token in Vault as `ACE_RELAY_TOKEN_<BOT>`.
-2. Vault: `HERMES_API_SERVER_KEY_<BOT>` (`openssl rand -hex 32`) and a gateway key `COLORLLM_HERMES_<BOT>_PROD` (`colorllm-onboard`: `color-llm/sonnet` + `color-llm/haiku`, its own budget).
+2. Vault: `HERMES_API_SERVER_KEY_<BOT>` (`openssl rand -hex 32`) and a gateway key `COLORLLM_HERMES_BOT_<BOT>_PROD` (`colorllm-onboard`: `color-llm/sonnet` + `color-llm/haiku`, its own budget).
 3. On the Mac, as `hermes`: `cp -R bots/_example bots/<bot-id>`, set `BOT_SLOT` and the channel ids, write `SOUL.md`.
 4. Push its secrets (section 3, with `<bot-id>`).
 5. `host/macos/start-stack.sh` (starts only what is not running), then `host/bot.sh <bot-id> logs ace-relay` shows `connected`.
@@ -208,10 +214,10 @@ Upgrade Hermes: change the commit in `compose.yaml` (`HERMES_COMMIT` default) th
 | Goal | Action |
 |---|---|
 | Stop the bot now | ACE Console, External bots, **Revoke** (clears the token hash and drops live sockets; `/open` answers 401 from then on). Then `host/bot.sh <bot-id> down` on the Mac. |
-| Token leaked or box suspected | **Rotate connection token** in the console (the old token and live sockets die at once), store the new one in Vault as that bot's `ACE_RELAY_TOKEN_<BOT>`, re-run `push-secrets.cjs <bot-id> relay`, `host/bot.sh <bot-id> up -d --force-recreate ace-relay`. |
-| LLM gateway key leaked | Revoke or rotate that key on color-llm (the subscription token is not on this box), update that bot's `COLORLLM_HERMES_<BOT>_PROD` in Vault, re-run `push-secrets.cjs <bot-id> hermes`, `host/bot.sh <bot-id> up -d --force-recreate hermes`. |
-| Search key leaked | Revoke it **at the search provider**, create a new one, update its Vault label, re-run `push-secrets.cjs <bot-id> hermes` for every bot, `host/macos/start-stack.sh`. |
-| Shared Hermes API key (`HERMES_API_SERVER_KEY`) | Generate a new value in Vault, then re-run **both** `push-secrets.cjs <bot-id> relay` and `push-secrets.cjs <bot-id> hermes` and `host/bot.sh <bot-id> up -d --force-recreate hermes ace-relay`. Updating only one side makes every relay request fail with 401. |
+| Token leaked or box suspected | **Rotate connection token** in the console (the old token and live sockets die at once), store the new one in Vault as that bot's `ACE_RELAY_TOKEN_<BOT>`, push it with the section 3 pipeline (`push-secrets.cjs <bot-id> relay | ... install-secrets.sh <bot-id> relay`), `host/bot.sh <bot-id> up -d --force-recreate ace-relay`. |
+| LLM gateway key leaked | Revoke or rotate that key on color-llm (the subscription token is not on this box), update that bot's `COLORLLM_HERMES_BOT_<BOT>_PROD` in Vault, push it with the section 3 pipeline (target `hermes`), `host/bot.sh <bot-id> up -d --force-recreate hermes`. |
+| Search key leaked | Revoke it **at the search provider**, create a new one, update its Vault label, push target `hermes` (section 3 pipeline) for every bot that uses it, then `host/bot.sh <bot-id> up -d --force-recreate hermes` for each. |
+| A bot's Hermes API key (`HERMES_API_SERVER_KEY_<BOT>`) | Generate a new value in Vault, then push **both** targets, `relay` and `hermes` (section 3 pipeline), and `host/bot.sh <bot-id> up -d --force-recreate hermes ace-relay`. Updating only one side makes every relay request fail with 401. |
 | Box compromised | Revoke the bot, wipe the Mac (erase all content and settings), rotate every label above. The box holds nothing else. |
 
 ## 7. Pilot checklist (operator)
