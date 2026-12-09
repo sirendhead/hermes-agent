@@ -1,4 +1,4 @@
-const DEFAULT_ENGINE = 'https://agent-chat-engine-prod.dongpt.workers.dev';
+const DEFAULT_ENGINE = 'https://studio.colorverse.dev';
 const isLoopback = (h) => h === 'localhost' || h === '127.0.0.1' || h === '::1' || h === '[::1]';
 
 function int(env, name, def, min, max) {

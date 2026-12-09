@@ -17,7 +17,7 @@ _config_version: 57                   # config_defaults.py:2663; matches the pin
 # default = model name, base_url = endpoint, api_key = ${ENV} reference expanded at load time (hermes_cli/config_secret_refs.py:1-12).
 model:
   provider: custom
-  default: claude-sub/sonnet
+  default: color-llm/sonnet
   base_url: https://llm.colorverse.dev/v1     # host must be on the egress allowlist (egress-proxy/allow.txt)
   api_key: ${HERMES_COLORLLM_KEY}
 
@@ -25,7 +25,7 @@ model:
 # website/docs/user-guide/features/fallback-providers.md:123-132: provider custom + base_url + key_env = env var NAME).
 fallback_providers:
   - provider: custom
-    model: claude-sub/haiku
+    model: color-llm/haiku
     base_url: https://llm.colorverse.dev/v1
     key_env: HERMES_COLORLLM_KEY
 
