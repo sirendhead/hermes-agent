@@ -1,16 +1,18 @@
 # Hermes Agent as an ACE external bot over socket_relay (ace-desktop#1339).
-# Runs ONLY on the dedicated VPS. Never run this on a machine that holds secrets.
+# ONE compose project per bot. Run it through host/bot.sh <bot-id> <compose args>, never bare `docker compose`: bot.sh passes the host
+# .env and bots/<bot-id>/bot.env, pins BOT_ID to the folder name, and checks BOT_SLOT is unique. Each bot gets its own containers,
+# networks, proxy, data dir, secrets dir and persona (bots/<bot-id>/SOUL.md), so bots never share memory or credentials (README "Bots").
 #
 #   egress-proxy  the only container with a route out; allowlist = LLM host, search host, ACE engine host
 #   hermes        api_server platform only (config.yaml mounted read-only), internal network, no published ports, locked config
 #   ace-relay     dials out to ACE (WSS), calls hermes over the internal network
 #
-# Secrets are NOT in this file or in the repo: $COLOR_HERMES_SECRETS_DIR/{relay,hermes}.env (owner-only 0600), see README.md.
-# Runs unchanged on macOS (Colima or OrbStack, arm64) and on a Linux VPS. Only two directories differ; set them in color/deploy/.env:
-#   macOS: HERMES_DATA_DIR=/Users/hermes/color-hermes/data   COLOR_HERMES_SECRETS_DIR=/Users/hermes/color-hermes/secrets
-#   VPS:   the defaults (/srv/color-hermes/data, /etc/color-hermes)
+# Secrets are NOT in this file or in the repo: $COLOR_HERMES_SECRETS_ROOT/<bot-id>/{relay,hermes}.env (owner-only 0600), see README.md.
+# Runs unchanged on macOS (Colima, arm64) and on a Linux VPS. Only two roots differ; set them in color/deploy/.env:
+#   macOS: HERMES_DATA_ROOT=/var/lib/color-hermes/bots (inside the Colima VM)   COLOR_HERMES_SECRETS_ROOT=/Users/hermes/color-hermes/secrets
+#   VPS:   the defaults (/srv/color-hermes/bots, /etc/color-hermes)
 # Images are built from source on the host, so they are native (arm64 on Apple Silicon); there is no platform: pin.
-name: color-hermes
+name: hermes-${BOT_ID:?run compose through host/bot.sh <bot-id>}
 
 x-hardening: &hardening
   read_only: true
@@ -27,11 +29,11 @@ services:
     build: ./egress-proxy
     image: color-hermes/egress-proxy:local
     volumes:
-      - ./egress-proxy/allow.txt:/etc/tinyproxy/allow.txt:ro   # copy from allow.txt.example and fill the two hosts
+      - ./egress-proxy/allow.txt:/etc/tinyproxy/allow.txt:ro   # shared by every bot; copy from allow.txt.example
     tmpfs: ["/tmp:size=16m,noexec,nosuid"]
     networks:
-      internal: { ipv4_address: 172.30.0.2 }
-      egress: { ipv4_address: 172.31.0.2 }
+      internal: { ipv4_address: "172.30.${BOT_SLOT}.2" }
+      egress: { ipv4_address: "172.31.${BOT_SLOT}.2" }
     mem_limit: 128m
     cpus: 0.5
     pids_limit: 64
@@ -49,7 +51,7 @@ services:
     user: "10000:10000"
     command: ["gateway", "run"]
     env_file:
-      - ${COLOR_HERMES_SECRETS_DIR:-/etc/color-hermes}/hermes.env        # API_SERVER_KEY, HERMES_COLORLLM_KEY, <search provider key>
+      - ${COLOR_HERMES_SECRETS_ROOT:-/etc/color-hermes}/${BOT_ID}/hermes.env   # API_SERVER_KEY, HERMES_COLORLLM_KEY, <search provider key>
     environment:
       HERMES_UID: "10000"
       HERMES_GID: "10000"
@@ -65,7 +67,9 @@ services:
       HTTP_PROXY: http://egress-proxy:8888
       NO_PROXY: localhost,127.0.0.1,egress-proxy,ace-relay
     volumes:
-      - ${HERMES_DATA_DIR:-/srv/color-hermes/data}:/opt/data
+      - ${HERMES_DATA_ROOT:-/srv/color-hermes/bots}/${BOT_ID}:/opt/data   # this bot's memory; never shared with another bot
+      # The bot's persona, read-only. It must be custom text: Hermes only seeds its default over a missing or legacy-template file.
+      - ./bots/${BOT_ID}/SOUL.md:/opt/data/SOUL.md:ro
       # The locked policy file, read-only: Hermes cannot rewrite its own config. If startup fails with a read-only error on this
       # file, see README Troubleshooting.
       - ./hermes/config.yaml:/opt/data/config.yaml:ro
@@ -93,11 +97,11 @@ services:
     depends_on:
       hermes: { condition: service_healthy }
     env_file:
-      - ${COLOR_HERMES_SECRETS_DIR:-/etc/color-hermes}/relay.env         # ACE_RELAY_TOKEN, HERMES_API_KEY (the same Vault label as API_SERVER_KEY)
+      - ${COLOR_HERMES_SECRETS_ROOT:-/etc/color-hermes}/${BOT_ID}/relay.env    # ACE_RELAY_TOKEN, HERMES_API_KEY (the same Vault label as API_SERVER_KEY)
     environment:
       ACE_ENGINE_URL: ${ACE_ENGINE_URL:-https://studio.colorverse.dev}   # must equal the host of the wss ticket URL the engine returns (its ACE_PUBLIC_URL)
-      # REQUIRED. Channel ids this instance may serve (one audience: Hermes memory is shared). Set in compose's .env file next to this file.
-      ACE_ALLOWED_CHANNEL_IDS: ${ACE_ALLOWED_CHANNEL_IDS:?set ACE_ALLOWED_CHANNEL_IDS in color/deploy/.env (comma-separated ACE channel ids)}
+      # REQUIRED. Channel ids this bot may serve (one audience per bot: its memory is shared across them). Set in bots/<bot-id>/bot.env.
+      ACE_ALLOWED_CHANNEL_IDS: ${ACE_ALLOWED_CHANNEL_IDS:?set ACE_ALLOWED_CHANNEL_IDS in bots/<bot-id>/bot.env (comma-separated ACE channel ids)}
       HERMES_API_URL: http://hermes:8642
       HERMES_MODEL: hermes-agent
       LOG_LEVEL: info
@@ -110,15 +114,17 @@ services:
     cpus: 0.5
     pids_limit: 128
 
+# Per-bot networks. BOT_SLOT (1-250, unique per host, checked by bot.sh) picks the subnets and the bridge names the nftables backstop
+# matches (brhi-* internal, brhe-* egress). Bots cannot reach each other: each bot's containers join only its own two bridges.
 networks:
   # internal: Docker adds no route out of this network. hermes and ace-relay can reach each other and the proxy only.
   internal:
     driver: bridge
     internal: true
-    driver_opts: { com.docker.network.bridge.name: br-color-int }
-    ipam: { config: [{ subnet: 172.30.0.0/24 }] }
+    driver_opts: { com.docker.network.bridge.name: "brhi-${BOT_SLOT:?set BOT_SLOT in bots/<bot-id>/bot.env}" }
+    ipam: { config: [{ subnet: "172.30.${BOT_SLOT}.0/24" }] }
   # egress: only the proxy joins it.
   egress:
     driver: bridge
-    driver_opts: { com.docker.network.bridge.name: br-color-egr }
-    ipam: { config: [{ subnet: 172.31.0.0/24 }] }
+    driver_opts: { com.docker.network.bridge.name: "brhe-${BOT_SLOT}" }
+    ipam: { config: [{ subnet: "172.31.${BOT_SLOT}.0/24" }] }

@@ -82,20 +82,23 @@ A dedicated machine: nothing else on it, no personal accounts. Do these once, at
    git clone --branch color-hermes https://github.com/sirendhead/hermes-agent.git ~/color-hermes/repo
    ```
    The Hermes container runs as UID 10000 with no capability to chown, so its data directory lives **inside the Colima VM**, pre-created for that UID by
-   `start-stack.sh` (`/var/lib/color-hermes/data`, mode 0700). A host (virtiofs) mount is not used for it. The cost: the data is not directly browsable from macOS.
-8. **compose `.env`** at `~/color-hermes/repo/color/deploy/.env` (not secret):
+   `start-stack.sh` (`/var/lib/color-hermes/bots/<bot-id>`, mode 0700). A host (virtiofs) mount is not used for it. The cost: the data is not directly browsable from macOS.
+8. **Host `.env`** at `~/color-hermes/repo/color/deploy/.env` (not secret; shared by every bot):
    ```
-   HERMES_DATA_DIR=/var/lib/color-hermes/data     # path INSIDE the Colima VM
-   COLOR_HERMES_SECRETS_DIR=/Users/hermes/color-hermes/secrets
-   ACE_ALLOWED_CHANNEL_IDS=<comma-separated ids, see section 4>
+   HERMES_DATA_ROOT=/var/lib/color-hermes/bots          # path INSIDE the Colima VM; each bot gets <root>/<bot-id>
+   COLOR_HERMES_SECRETS_ROOT=/Users/hermes/color-hermes/secrets
+   ACE_ENGINE_URL=https://studio.colorverse.dev
+   COLIMA_CPU=4                                         # VM size (start-stack.sh); default 4 CPU / 8 GB = about 3 bots
+   COLIMA_MEMORY=8
    ```
+   Each bot then gets a folder `bots/<bot-id>/` (section "Bots").
 9. **Autostart at boot** (admin, once; runs as `hermes`, no GUI login needed). The `hermes` account can edit its own clone, so **do not install the plist from it**: review
    and install it from an admin-owned checkout at the approved commit (`git clone` as admin into an admin-only directory, `git checkout <approved sha>`):
    ```bash
    sudo install -m 0644 -o root -g wheel <admin-checkout>/color/deploy/host/macos/dev.color.hermes-stack.plist /Library/LaunchDaemons/
    sudo launchctl bootstrap system /Library/LaunchDaemons/dev.color.hermes-stack.plist
    ```
-   `host/macos/start-stack.sh` starts Colima (arm64, 2 CPU, 4 GB, 40 GB disk) and then `docker compose up -d --build`. The installed plist is root-owned; the script it runs executes only as `hermes`, so editing it gains nothing beyond what that account already has. The daemon is the only autostart; do not add login items.
+   `host/macos/start-stack.sh` starts Colima (arm64, `COLIMA_CPU`/`COLIMA_MEMORY`, default 4 CPU / 8 GB, 40 GB disk) and then every bot in `bots/` whose secrets are installed (`host/bot.sh <bot-id> up -d`). A bot that fails does not stop the others; the script exits non-zero and launchd retries it. The installed plist is root-owned; the script it runs executes only as `hermes`, so editing it gains nothing beyond what that account already has. The daemon is the only autostart; do not add login items.
 
 ### Pin the images (once, before the first start)
 
@@ -119,79 +122,108 @@ the commit pinned in `compose.yaml` (`HERMES_COMMIT`); its Dockerfile pins its o
 2. **Host backstop (Linux or inside the Colima VM).** `host/nftables-egress.nft` drops anything from the egress bridge that is not the proxy's TCP 443 or DNS, and any
    container traffic to private or link-local ranges. macOS itself has no nftables, so the layer-2 backstop is **optional on the Mac mini**:
    `start-stack.sh` loads it into the Colima VM only if `nft` exists there (`colima ssh -- sudo apt-get install -y nftables` once). The macOS application firewall
-   filters inbound only, so on the Mac the proxy is the single enforced layer. The bridge names in the file (`br-color-int`, `br-color-egr`) are the compose-pinned ones, valid inside the VM too.
+   filters inbound only, so on the Mac the proxy is the single enforced layer. The file matches the per-bot bridge names compose pins (`brhi-<slot>` internal, `brhe-<slot>` egress), valid inside the VM too.
    On a Linux VPS, install it as described in the VPS section.
 
-**Plain HTTP through the proxy (accepted for the pilot):** tinyproxy's `ConnectPort 443` limits only CONNECT tunnels. An ordinary `http://` request to an *allowlisted* host on another port would still be forwarded. Hermes and the relay only use HTTPS and the allowlist has three hosts, so this is a narrow residual; a proxy that denies every method but CONNECT would close it (follow-up). Add to the acceptance check: `docker compose exec ace-relay node -e "fetch('http://llm.colorverse.dev:8080/').then(r=>console.log(r.status),e=>console.log('blocked'))"` should fail or be refused; record the result.
+**Plain HTTP through the proxy (accepted for the pilot):** tinyproxy's `ConnectPort 443` limits only CONNECT tunnels. An ordinary `http://` request to an *allowlisted* host on another port would still be forwarded. Hermes and the relay only use HTTPS and the allowlist has three hosts, so this is a narrow residual; a proxy that denies every method but CONNECT would close it (follow-up). Add to the acceptance check: `host/bot.sh <bot-id> exec ace-relay node -e "fetch('http://llm.colorverse.dev:8080/').then(r=>console.log(r.status),e=>console.log('blocked'))"` should fail or be refused; record the result.
 
 **Known limit (accepted for the pilot):** the proxy checks the CONNECT host name and then forwards encrypted bytes, so it cannot see the HTTP host inside the tunnel. A fully compromised container could therefore try to reach another site that shares the same CDN edge IPs as an allowed host. The allowlist still blocks everything else, the box holds no other data, and the bot has no tool that opens connections of its own. Closing this fully needs fixed-upstream gateways that terminate TLS per host; track it as a follow-up before widening the pilot.
 
-Verify (from the Mac): `docker compose exec ace-relay node -e "fetch('https://example.com').then(r=>console.log(r.status),e=>console.log('blocked'))"` prints `403` (refused by the proxy) or `blocked`, never `200`.
+Verify (from the Mac): `host/bot.sh <bot-id> exec ace-relay node -e "fetch('https://example.com').then(r=>console.log(r.status),e=>console.log('blocked'))"` prints `403` (refused by the proxy) or `blocked`, never `200`.
 
 ## 3. Secrets: Vault labels to the Mac
 
-Secrets exist in two owner-only files, `relay.env` and `hermes.env` in `COLOR_HERMES_SECRETS_DIR` (0600, owned by `hermes`). They are never in the repo, in `compose.yaml`,
+Each bot has two owner-only files, `relay.env` and `hermes.env` in `COLOR_HERMES_SECRETS_ROOT/<bot-id>/` (0600, dirs 0700, owned by `hermes`). They are never in the repo, in `compose.yaml`,
 in chat or in a shell history. From the operator machine, with the labels available to `vault_exec` (Tailscale or a one-time SSH session to the Mac, then turn SSH off again):
 
 ```bash
 # vault_exec runs cmd.exe: put the pipeline in a .cjs/.sh you control, as the Color Vault flow requires.
-vault_exec ... node color/deploy/host/push-secrets.cjs relay  | ssh hermes@MAC COLOR_HERMES_SECRETS_DIR=/Users/hermes/color-hermes/secrets /Users/hermes/color-hermes/repo/color/deploy/host/install-secrets.sh relay
-vault_exec ... node color/deploy/host/push-secrets.cjs hermes | ssh hermes@MAC COLOR_HERMES_SECRETS_DIR=/Users/hermes/color-hermes/secrets /Users/hermes/color-hermes/repo/color/deploy/host/install-secrets.sh hermes
+vault_exec ... node color/deploy/host/push-secrets.cjs <bot-id> relay  | ssh hermes@MAC COLOR_HERMES_SECRETS_ROOT=/Users/hermes/color-hermes/secrets /Users/hermes/color-hermes/repo/color/deploy/host/install-secrets.sh <bot-id> relay
+vault_exec ... node color/deploy/host/push-secrets.cjs <bot-id> hermes | ssh hermes@MAC COLOR_HERMES_SECRETS_ROOT=/Users/hermes/color-hermes/secrets /Users/hermes/color-hermes/repo/color/deploy/host/install-secrets.sh <bot-id> hermes
 ```
 
-`HERMES_API_SERVER_KEY` fills both `API_SERVER_KEY` (hermes.env) and `HERMES_API_KEY` (relay.env), so they cannot differ.
-`install-secrets.sh` accepts only the allowlisted names (including `HERMES_COLORLLM_KEY`, which `push-secrets.cjs` fills from the Vault label `COLORLLM_HERMES_AGENT_ACE_BOT_PROD`) and never echoes a value. `.env.example` lists the variable names.
+Vault labels per bot (`<BOT>` = the id upper-cased, `-` as `_`): `ACE_RELAY_TOKEN_<BOT>`, `HERMES_API_SERVER_KEY_<BOT>`, `COLORLLM_HERMES_<BOT>_PROD`; the search key
+`TAVILY_API_KEY_HERMES` is shared. The first bot, `pilot`, keeps its original labels (`ACE_RELAY_TOKEN`, `HERMES_API_SERVER_KEY`, `COLORLLM_HERMES_AGENT_ACE_BOT_PROD`).
+The API-server label fills both `API_SERVER_KEY` (hermes.env) and `HERMES_API_KEY` (relay.env), so they cannot differ.
+`install-secrets.sh` accepts only the allowlisted names and never echoes a value. Tests: `node --test color/deploy/host/test/deploy-scripts.test.cjs`.
 
 ## 4. Register the bot in ACE (admin, after the engine flag is on)
 
 1. Console, Apps, **External bots**, Register. Name for example `Hermes Research`, provider `hermes`, transport **`socket_relay`**,
    availability **`admin_only`**. (The engine default for a new bot is `open`: set `admin_only` explicitly.) Do not enter an endpoint URL: a relay bot has none.
-2. Copy the **`xsck_` connection token** shown once into Vault as label `ACE_RELAY_TOKEN`. Do **not** paste it into chat, a ticket or a file in the repo.
+2. Copy the **`xsck_` connection token** shown once into Vault as label `ACE_RELAY_TOKEN_<BOT>`. Do **not** paste it into chat, a ticket or a file in the repo.
    It is stored hashed and is never shown again; if lost, use **Rotate connection token** (this drops the live sockets).
 3. Attach the bot to the pilot channel and open a DM with it (system admins only, because of `admin_only`).
 4. **Allowlist the channels.** Hermes' built-in memory is one store for the whole instance (not per channel), and it is loaded into later replies. So **one instance serves one audience**.
-   Set `ACE_ALLOWED_CHANNEL_IDS=<id>,<id>` in `color/deploy/.env` (compose refuses to start without it; `*` means every channel and is for a throwaway test only).
+   Set `ACE_ALLOWED_CHANNEL_IDS=<id>,<id>` in `bots/<bot-id>/bot.env` (compose refuses to start without it; `*` means every channel and is for a throwaway test only).
    Only list channels whose members may all read what the others told the bot. Any other channel gets a polite refusal and nothing reaches Hermes. The first mention from a
-   new channel logs `envelope_rejected` with its `channel_id` (ids are not secrets); add it to the list and `docker compose up -d ace-relay`.
-   Never reuse a data directory across audiences: to reassign the bot to a different audience (or after any period when it served more channels), stop the stack and start from a fresh `HERMES_DATA_DIR`, because `MEMORY.md` and `USER.md` persist there.
+   new channel logs `envelope_rejected` with its `channel_id` (ids are not secrets); add it to the list and `host/bot.sh <bot-id> up -d ace-relay`.
+   Never reuse a data directory across audiences: to reassign the bot to a different audience (or after any period when it served more channels), stop it and start from a fresh `HERMES_DATA_ROOT/<bot-id>`, because `MEMORY.md` and `USER.md` persist there. A different audience should get its own bot (section "Bots").
    If you cannot accept shared memory, set `memory_enabled` and `user_profile_enabled` to `false` in `hermes/config.yaml`.
+
+## Bots (several Hermes bots on one host)
+
+Each bot is its own compose project (`hermes-<bot-id>`) with its own containers, egress proxy, private networks, data dir (memory),
+secrets dir, gateway key and persona. Bots cannot reach each other and never share memory, so give each audience or role its own bot.
+The image is built once and shared; `allow.txt` and the locked `hermes/config.yaml` are shared too.
+
+`bots/<bot-id>/` (git-ignored; copy `bots/_example/`):
+- `bot.env`: `BOT_SLOT` (1-250, unique on the host; it picks the bot's subnets) and `ACE_ALLOWED_CHANNEL_IDS`.
+- `SOUL.md`: the persona (who the bot is, how it answers), mounted read-only, at most 16 KB. It must be your own text: Hermes seeds its default only over a missing or legacy-template file.
+
+**Add a bot** (id: a-z, 0-9, `-`, at most 24 characters):
+1. ACE Console: register a `socket_relay` bot, `admin_only`; store its `xsck_` token in Vault as `ACE_RELAY_TOKEN_<BOT>`.
+2. Vault: `HERMES_API_SERVER_KEY_<BOT>` (`openssl rand -hex 32`) and a gateway key `COLORLLM_HERMES_<BOT>_PROD` (`colorllm-onboard`: `color-llm/sonnet` + `color-llm/haiku`, its own budget).
+3. On the Mac, as `hermes`: `cp -R bots/_example bots/<bot-id>`, set `BOT_SLOT` and the channel ids, write `SOUL.md`.
+4. Push its secrets (section 3, with `<bot-id>`).
+5. `host/macos/start-stack.sh` (starts only what is not running), then `host/bot.sh <bot-id> logs ace-relay` shows `connected`.
+6. Attach the bot to its channels in ACE.
+
+**Remove a bot:** revoke it in ACE, `host/bot.sh <bot-id> down`, revoke its gateway key, delete `bots/<bot-id>`, its secrets dir, and (to drop its memory)
+`colima ssh -- sudo rm -rf /var/lib/color-hermes/bots/<bot-id>`.
+
+**Sizing:** a bot is capped at about 2.4 GB (hermes 2 GB, relay 256 MB, proxy 128 MB) and idles near 400 MB. The default VM (4 CPU / 8 GB) holds about 3 bots; 8 CPU / 20 GB holds 8-10 (leave room for anything else on the Mac).
+Resize with `COLIMA_CPU`/`COLIMA_MEMORY` in `.env`, then `colima stop && host/macos/start-stack.sh` (every bot restarts).
 
 ## 5. Start, stop, update
 
+Always go through `host/bot.sh <bot-id>` (it picks the bot's env files and project name; bare `docker compose` refuses to run):
+
 ```bash
 cd ~/color-hermes/repo/color/deploy
-docker compose build               # hermes builds from the pinned commit; first build takes a while
-docker compose up -d               # (or just reboot: the LaunchDaemon does this)
-docker compose ps                  # hermes (healthy), ace-relay (healthy), egress-proxy
-docker compose logs -f ace-relay   # JSON lines: connected, envelope_acked, reply_sent. No tokens, no message text.
-docker compose stop                # stop; sockets close, readiness goes offline within about 2 minutes
-docker compose down                # stop and remove containers; data stays in HERMES_DATA_DIR
+host/macos/start-stack.sh             # start every configured bot (what the LaunchDaemon runs at boot)
+host/bot.sh pilot build               # hermes builds from the pinned commit; first build takes a while
+host/bot.sh pilot up -d
+host/bot.sh pilot ps                  # hermes (healthy), ace-relay (healthy), egress-proxy
+host/bot.sh pilot logs -f ace-relay   # JSON lines: connected, envelope_acked, reply_sent. No tokens, no message text.
+host/bot.sh pilot stop                # stop; sockets close, readiness goes offline within about 2 minutes
+host/bot.sh pilot down                # stop and remove containers; data stays in HERMES_DATA_ROOT/pilot
 ```
 
 Upgrade Hermes: change the commit in `compose.yaml` (`HERMES_COMMIT` default) through a PR that also records why, merge it, `git pull` in the clone,
-`docker compose build hermes && docker compose up -d`. Never track a branch on this box. Run any maintenance as the `hermes` user over a short-lived SSH session.
+`host/bot.sh pilot build hermes && host/bot.sh pilot up -d` (canary), then `host/macos/start-stack.sh` for the rest. Every bot uses the same image. Never track a branch on this box. Run any maintenance as the `hermes` user over a short-lived SSH session.
 
 ## 6. Revoke (any of these)
 
 | Goal | Action |
 |---|---|
-| Stop the bot now | ACE Console, External bots, **Revoke** (clears the token hash and drops live sockets; `/open` answers 401 from then on). Then `docker compose down` on the Mac. |
-| Token leaked or box suspected | **Rotate connection token** in the console (the old token and live sockets die at once), store the new one in Vault as `ACE_RELAY_TOKEN`, re-run `push-secrets.cjs relay`, `docker compose up -d --force-recreate ace-relay`. |
-| LLM gateway key leaked | Revoke or rotate that key on color-llm (the subscription token is not on this box), update `COLORLLM_HERMES_AGENT_ACE_BOT_PROD` in Vault, re-run `push-secrets.cjs hermes`, `docker compose up -d --force-recreate hermes`. |
-| Search key leaked | Revoke it **at the search provider**, create a new one, update its Vault label, re-run `push-secrets.cjs hermes`, `docker compose up -d --force-recreate hermes`. |
-| Shared Hermes API key (`HERMES_API_SERVER_KEY`) | Generate a new value in Vault, then re-run **both** `push-secrets.cjs relay` and `push-secrets.cjs hermes` and `docker compose up -d --force-recreate hermes ace-relay`. Updating only one side makes every relay request fail with 401. |
+| Stop the bot now | ACE Console, External bots, **Revoke** (clears the token hash and drops live sockets; `/open` answers 401 from then on). Then `host/bot.sh <bot-id> down` on the Mac. |
+| Token leaked or box suspected | **Rotate connection token** in the console (the old token and live sockets die at once), store the new one in Vault as that bot's `ACE_RELAY_TOKEN_<BOT>`, re-run `push-secrets.cjs <bot-id> relay`, `host/bot.sh <bot-id> up -d --force-recreate ace-relay`. |
+| LLM gateway key leaked | Revoke or rotate that key on color-llm (the subscription token is not on this box), update that bot's `COLORLLM_HERMES_<BOT>_PROD` in Vault, re-run `push-secrets.cjs <bot-id> hermes`, `host/bot.sh <bot-id> up -d --force-recreate hermes`. |
+| Search key leaked | Revoke it **at the search provider**, create a new one, update its Vault label, re-run `push-secrets.cjs <bot-id> hermes` for every bot, `host/macos/start-stack.sh`. |
+| Shared Hermes API key (`HERMES_API_SERVER_KEY`) | Generate a new value in Vault, then re-run **both** `push-secrets.cjs <bot-id> relay` and `push-secrets.cjs <bot-id> hermes` and `host/bot.sh <bot-id> up -d --force-recreate hermes ace-relay`. Updating only one side makes every relay request fail with 401. |
 | Box compromised | Revoke the bot, wipe the Mac (erase all content and settings), rotate every label above. The box holds nothing else. |
 
 ## 7. Pilot checklist (operator)
 
-- [ ] `docker compose ps` shows all three healthy; `ace-relay` logs `connected`.
+- [ ] `host/bot.sh <bot-id> ps` shows all three healthy; `ace-relay` logs `connected`.
 - [ ] Reboot test: restart the Mac, unlock FileVault if needed, and the stack comes back with no GUI login (`~/color-hermes/stack.log`).
-- [ ] Console shows the bot **readiness `connected`** (detail `socket_live`); `docker compose stop ace-relay` flips it to `offline` within about 2 minutes, and `up` brings it back.
+- [ ] Console shows the bot **readiness `connected`** (detail `socket_live`); `host/bot.sh <bot-id> stop ace-relay` flips it to `offline` within about 2 minutes, and `up` brings it back.
 - [ ] **DM:** ask a research question; one reply arrives in the same DM. Ask a follow-up in the same thread; Hermes answers with that thread's context.
 - [ ] **@mention** in the pilot channel: one threaded reply under the mention.
 - [ ] **Routine:** a scheduled task with a text prompt addressed to the bot runs once and posts its reply.
 - [ ] **Negative checks:** ask it to run a command or write a file; it declines (no such tool). A non-admin cannot attach it (`admin_only`). A mention from a channel not in `ACE_ALLOWED_CHANNEL_IDS` gets the refusal. A message containing `@file:/opt/data/config.yaml` does not echo any file content.
-- [ ] **Egress:** the verify command in section 2 is refused; `docker compose logs egress-proxy` shows only the allowed hosts (ACE, `llm.colorverse.dev`, the search host).
+- [ ] **Egress:** the verify command in section 2 is refused; `host/bot.sh <bot-id> logs egress-proxy` shows only the allowed hosts (ACE, `llm.colorverse.dev`, the search host).
 - [ ] **Gateway:** color-llm spend for the `COLORLLM_HERMES_AGENT_ACE_BOT_PROD` key shows requests only on `color-llm/sonnet` or `color-llm/haiku`, within its budget.
 - [ ] **Revoke:** revoke in the console; readiness becomes `disabled`, the relay logs `open_failed` with 401 and retries slowly, and no new run reaches the box.
 
@@ -210,12 +242,12 @@ Upgrade Hermes: change the commit in `compose.yaml` (`HERMES_COMMIT` default) th
 Same `compose.yaml`, same config. Differences:
 
 - **Bootstrap (root, once):** non-root `deploy` user with key-only SSH; `ufw default deny incoming` with SSH allowed only from one fixed address or the Tailscale
-  interface; `unattended-upgrades`; Docker Engine and the compose plugin from the official repo. Do not add `deploy` to the `docker` group; use `sudo docker compose`.
+  interface; `unattended-upgrades`; Docker Engine and the compose plugin from the official repo. Do not add `deploy` to the `docker` group; use `sudo host/bot.sh <bot-id> ...`.
 - **Paths:** clone to `/opt/color-hermes` (`sudo git clone --branch color-hermes https://github.com/sirendhead/hermes-agent.git /opt/color-hermes`); secrets in
-  `/etc/color-hermes/{relay,hermes}.env` (root 0600, compose default); data in `/srv/color-hermes/data`, created with the image UID:
-  `sudo install -d -o 10000 -g 10000 -m 0700 /srv/color-hermes/data`. No `.env` overrides are needed except `ACE_ALLOWED_CHANNEL_IDS`.
+  `/etc/color-hermes/<bot-id>/{relay,hermes}.env` (root 0600, compose default); data in `/srv/color-hermes/bots/<bot-id>`, created with the image UID:
+  `sudo install -d -o 10000 -g 10000 -m 0700 /srv/color-hermes/bots/<bot-id>`. No host `.env` is needed; each bot still needs `bots/<bot-id>/`.
 - **Secrets installer as root:** `echo 'deploy ALL=(root) NOPASSWD: /opt/color-hermes/color/deploy/host/install-secrets.sh' | sudo tee /etc/sudoers.d/color-hermes >/dev/null && sudo chmod 0440 /etc/sudoers.d/color-hermes && sudo visudo -cf /etc/sudoers.d/color-hermes`,
-  then push with `ssh deploy@BOX sudo /opt/color-hermes/color/deploy/host/install-secrets.sh relay|hermes`.
+  then push with `ssh deploy@BOX sudo /opt/color-hermes/color/deploy/host/install-secrets.sh <bot-id> relay|hermes`.
 - **Docker daemon:** `sudo install -m 0644 /opt/color-hermes/color/deploy/host/daemon.json /etc/docker/daemon.json && sudo systemctl restart docker`.
 - **nftables backstop (VPS only):** `sudo install -D -m 0644 host/nftables-egress.nft /etc/nftables.d/color-hermes-egress.nft && sudo nft -f /etc/nftables.d/color-hermes-egress.nft`,
   included from `/etc/nftables.conf` with `nftables.service` ordered after `docker.service`.
@@ -224,13 +256,13 @@ Same `compose.yaml`, same config. Differences:
 ## Troubleshooting
 
 - **hermes fails on the read-only `config.yaml` or `.env` mount** (a write or chown error naming `/opt/data/config.yaml` or `/opt/data/.env`). Do **not** make either file writable by the Hermes user: that lets the runtime replace its own policy. Stop, keep the box offline, and report the exact error in the PR so the image or config can be fixed instead.
-- **hermes cannot write `/opt/data` (permission denied) on the Mac.** Check inside the VM: `colima ssh -- ls -ldn /var/lib/color-hermes/data` must show owner `10000 10000`, mode 0700, and `HERMES_DATA_DIR` must be that VM path (not a macOS path).
+- **hermes cannot write `/opt/data` (permission denied) on the Mac.** Check inside the VM: `colima ssh -- ls -ldn /var/lib/color-hermes/bots/<bot-id>` must show owner `10000 10000`, mode 0700, and `HERMES_DATA_ROOT` must be that VM path (not a macOS path).
 - **hermes will not start non-root (s6 / read-only fs error).** The image's supported non-root start is `user: 10000:10000` (its own `hermes` user) with a pre-owned
   data directory, as configured. If your build still needs root for s6, make the smallest change and re-test: remove `user:` and `no-new-privileges` from the `hermes`
   service, keep `cap_drop: [ALL]` and add back only `CHOWN, SETUID, SETGID, DAC_OVERRIDE, FOWNER`, keep `HERMES_UID/HERMES_GID`. For a "read-only file system" error
   add a `tmpfs` for that exact path rather than dropping `read_only`. Record what you changed in the PR.
 - **`ace-relay` logs `open_failed` code `bad_ticket_url`.** `ACE_ENGINE_URL` is not the engine's public host: the engine returns its wss ticket on `ACE_PUBLIC_URL` (`studio.colorverse.dev`), and the relay only dials the host it was configured with. Set `ACE_ENGINE_URL=https://studio.colorverse.dev` and allow that host in `allow.txt`.
 - **`ace-relay` logs `open_failed` status 404.** The engine flag `EXTERNAL_SOCKET_RELAY` is off.  **401:** wrong or rotated token, or the bot is revoked.  **429 socket_cap:** four sockets already open for this bot.
-- **`ace-relay` cannot connect through the proxy.** Confirm `docker compose logs egress-proxy` shows the engine host being refused or allowed; fix `allow.txt` and `docker compose restart egress-proxy`.
+- **`ace-relay` cannot connect through the proxy.** Confirm `host/bot.sh <bot-id> logs egress-proxy` shows the engine host being refused or allowed; fix `allow.txt` and `host/bot.sh <bot-id> restart egress-proxy`.
 - **Hermes errors reaching the LLM.** `llm.colorverse.dev` is missing from `allow.txt`; or the gateway answers 401 (key revoked or over budget) or 404 (model alias `color-llm/sonnet` or `color-llm/haiku` not enabled for this key).
 - **Stack does not return after a reboot.** FileVault is waiting at the pre-boot screen, or the LaunchDaemon is not loaded: `sudo launchctl print system/dev.color.hermes-stack` and read `~/color-hermes/stack.log`.

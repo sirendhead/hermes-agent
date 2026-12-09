@@ -1,21 +1,36 @@
 #!/bin/bash
 # Started at boot by the LaunchDaemon dev.color.hermes-stack (runs as user `hermes`, no GUI login needed).
-# Idempotent: safe to run by hand as `hermes`.
+# Starts every configured bot (bots/<bot-id>/ with its secrets in place). Idempotent: safe to run by hand as `hermes`.
 set -euo pipefail
 export HOME="/Users/hermes"
 export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-repo="$HOME/color-hermes/repo/color/deploy"
+deploy="$HOME/color-hermes/repo/color/deploy"
+envget() { [ -f "$deploy/.env" ] && sed -n "s/^$1=\(.*\)$/\1/p" "$deploy/.env" | tail -1; return 0; }
+data_root="$(envget HERMES_DATA_ROOT)"; data_root="${data_root:-/var/lib/color-hermes/bots}"
+secrets_root="$(envget COLOR_HERMES_SECRETS_ROOT)"; secrets_root="${secrets_root:-$HOME/color-hermes/secrets}"
 
-# Apple Silicon VM (vz = Apple Virtualization framework) so every image runs as arm64. Starting an already-running VM is a no-op.
-colima start --arch aarch64 --vm-type vz --cpu 2 --memory 4 --disk 40 --mount-type virtiofs
+# Apple Silicon VM (vz = Apple Virtualization framework), native arm64. Starting a running VM is a no-op; to apply a new size, run
+# `colima stop` and then this script. Each bot needs at most ~2.4 GB (hermes 2g + relay 256m + proxy 128m) and ~400 MB idle.
+cpu="$(envget COLIMA_CPU)"; mem="$(envget COLIMA_MEMORY)"
+colima start --arch aarch64 --vm-type vz --cpu "${cpu:-4}" --memory "${mem:-8}" --disk 40 --mount-type virtiofs
 
-# VM-local data dir owned by the image UID (a host virtiofs mount does not give container UID 10000 write access). Idempotent.
-colima ssh -- sudo install -d -o 10000 -g 10000 -m 0700 /var/lib/color-hermes/data
-
-cd "$repo"
-docker compose up -d --build
+build="--build"   # build the shared images once, with the first bot
+failed=0; started=0
+for env in "$deploy"/bots/*/bot.env; do
+  [ -f "$env" ] || continue
+  id="$(basename "$(dirname "$env")")"
+  [ "$id" = "_example" ] && continue
+  if [ ! -f "$secrets_root/$id/relay.env" ] || [ ! -f "$secrets_root/$id/hermes.env" ]; then
+    echo "skip $id: secrets not installed in $secrets_root/$id" >&2; continue
+  fi
+  # VM-local data dir owned by the image UID (a virtiofs host mount would not give UID 10000 write access).
+  colima ssh -- sudo install -d -o 10000 -g 10000 -m 0700 "$data_root/$id"
+  if "$deploy/host/bot.sh" "$id" up -d $build; then started=$((started+1)); build=""; else echo "bot $id failed to start" >&2; failed=1; fi
+done
+echo "started $started bot(s)"
 
 # Best-effort backstop INSIDE the Colima VM (the docker bridges live there). Needs `nft` in the VM, see README.
 if colima ssh -- command -v nft >/dev/null 2>&1; then
-  colima ssh -- sudo nft -f - < "$repo/host/nftables-egress.nft" || echo "nft backstop not loaded" >&2
+  colima ssh -- sudo nft -f - < "$deploy/host/nftables-egress.nft" || echo "nft backstop not loaded" >&2
 fi
+exit "$failed"
