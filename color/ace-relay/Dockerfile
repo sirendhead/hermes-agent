@@ -2,7 +2,7 @@
 # Node >= 22.21 is required for NODE_USE_ENV_PROXY (the egress allowlist runs through a forward proxy).
 # Pin the base by digest before the first deploy (see color/deploy/README.md, "Pin the images"):
 #   docker buildx imagetools inspect node:22-bookworm-slim
-ARG NODE_IMAGE=node:22-bookworm-slim
+ARG NODE_IMAGE=node:22-bookworm-slim@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb
 FROM ${NODE_IMAGE}
 ENV NODE_ENV=production NODE_USE_ENV_PROXY=1
 WORKDIR /app

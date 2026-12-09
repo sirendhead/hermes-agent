@@ -3,7 +3,7 @@
 Tracking: ace-desktop#1339. Operator decisions (2026-12-08): the host is a **dedicated Mac mini** (a VPS stays a supported variant, see the
 last section), transport `socket_relay` (the box dials out, no inbound port), Hermes job = research + memory with **no shell and no file
 writes**, availability `admin_only` for the pilot, and the LLM is the **color-llm gateway** (`https://llm.colorverse.dev/v1`, model
-`claude-sub/sonnet`, fallback `claude-sub/haiku`) using a scoped gateway key.
+`color-llm/sonnet`, fallback `color-llm/haiku`, metered) using a scoped gateway key. The `claude-sub/*` subscription lane cannot serve Hermes yet: it does not support OpenAI tool calling (sirendhead/color-sub-relay#23).
 
 ```
 ACE engine <--WSS (xsck_ token, outbound only)-- ace-relay --http, internal net--> hermes (api_server only)
@@ -21,7 +21,7 @@ The same `compose.yaml` runs on the Mac mini and on a Linux VPS. The macOS piece
 2. Vault labels (labels only, never values in chat): `ACE_RELAY_TOKEN` (created at registration, step 4),
    `HERMES_API_SERVER_KEY` (generate: `openssl rand -hex 32`, at least 16 characters), `COLORLLM_HERMES_AGENT_ACE_BOT_PROD`, and `TAVILY_API_KEY_HERMES` (the operator creates the Tavily key in their own Tavily account and stores it in Vault, never in chat).
 3. **`COLORLLM_HERMES_AGENT_ACE_BOT_PROD` is a gateway key, not the subscription token.** Mint it with the color-llm key tooling (`colorllm-onboard`): scoped to the two models
-   `claude-sub/sonnet` and `claude-sub/haiku`, with a monthly spend budget and an alert, and nothing else. The Claude subscription OAuth token stays on the gateway and
+   `color-llm/sonnet` and `color-llm/haiku`, with a monthly spend budget and an alert, and nothing else. The Claude subscription OAuth token stays on the gateway and
    must never be copied to this machine; `auth.adopt_external_logins` is `false` in `hermes/config.yaml` and the box has no `~/.claude` or `~/.codex` login to adopt anyway.
 4. Search is Tavily (next section): `web.backend` and the allowlist are already set; no placeholders remain.
 
@@ -192,7 +192,7 @@ Upgrade Hermes: change the commit in `compose.yaml` (`HERMES_COMMIT` default) th
 - [ ] **Routine:** a scheduled task with a text prompt addressed to the bot runs once and posts its reply.
 - [ ] **Negative checks:** ask it to run a command or write a file; it declines (no such tool). A non-admin cannot attach it (`admin_only`). A mention from a channel not in `ACE_ALLOWED_CHANNEL_IDS` gets the refusal. A message containing `@file:/opt/data/config.yaml` does not echo any file content.
 - [ ] **Egress:** the verify command in section 2 is refused; `docker compose logs egress-proxy` shows only the allowed hosts (ACE, `llm.colorverse.dev`, the search host).
-- [ ] **Gateway:** color-llm spend for the `COLORLLM_HERMES_AGENT_ACE_BOT_PROD` key shows requests only on `claude-sub/sonnet` or `claude-sub/haiku`, within its budget.
+- [ ] **Gateway:** color-llm spend for the `COLORLLM_HERMES_AGENT_ACE_BOT_PROD` key shows requests only on `color-llm/sonnet` or `color-llm/haiku`, within its budget.
 - [ ] **Revoke:** revoke in the console; readiness becomes `disabled`, the relay logs `open_failed` with 401 and retries slowly, and no new run reaches the box.
 
 ## What the adapter guarantees (code: `color/ace-relay`)
@@ -229,7 +229,8 @@ Same `compose.yaml`, same config. Differences:
   data directory, as configured. If your build still needs root for s6, make the smallest change and re-test: remove `user:` and `no-new-privileges` from the `hermes`
   service, keep `cap_drop: [ALL]` and add back only `CHOWN, SETUID, SETGID, DAC_OVERRIDE, FOWNER`, keep `HERMES_UID/HERMES_GID`. For a "read-only file system" error
   add a `tmpfs` for that exact path rather than dropping `read_only`. Record what you changed in the PR.
+- **`ace-relay` logs `open_failed` code `bad_ticket_url`.** `ACE_ENGINE_URL` is not the engine's public host: the engine returns its wss ticket on `ACE_PUBLIC_URL` (`studio.colorverse.dev`), and the relay only dials the host it was configured with. Set `ACE_ENGINE_URL=https://studio.colorverse.dev` and allow that host in `allow.txt`.
 - **`ace-relay` logs `open_failed` status 404.** The engine flag `EXTERNAL_SOCKET_RELAY` is off.  **401:** wrong or rotated token, or the bot is revoked.  **429 socket_cap:** four sockets already open for this bot.
 - **`ace-relay` cannot connect through the proxy.** Confirm `docker compose logs egress-proxy` shows the engine host being refused or allowed; fix `allow.txt` and `docker compose restart egress-proxy`.
-- **Hermes errors reaching the LLM.** `llm.colorverse.dev` is missing from `allow.txt`; or the gateway answers 401 (key revoked or over budget) or 404 (model alias `claude-sub/*` not enabled for this key).
+- **Hermes errors reaching the LLM.** `llm.colorverse.dev` is missing from `allow.txt`; or the gateway answers 401 (key revoked or over budget) or 404 (model alias `color-llm/sonnet` or `color-llm/haiku` not enabled for this key).
 - **Stack does not return after a reboot.** FileVault is waiting at the pre-boot screen, or the LaunchDaemon is not loaded: `sudo launchctl print system/dev.color.hermes-stack` and read `~/color-hermes/stack.log`.
