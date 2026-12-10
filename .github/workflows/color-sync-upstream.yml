@@ -90,6 +90,8 @@ jobs:
           if [ -n "${SOAK_REASON:-}" ]; then
             [ -n "${INPUT_TAG:-}" ] || { echo "::error::soak_override_reason needs an explicit tag"; exit 1; }
             reason_re='^[A-Za-z0-9 .,:;()/#_-]{10,200}$'
+            letters="$(printf '%s' "$SOAK_REASON" | tr -cd 'A-Za-z0-9')"
+            [ "${#letters}" -ge 8 ] || { echo "::error::soak_override_reason needs at least 8 letters or digits"; exit 1; }
             [[ "$SOAK_REASON" =~ $reason_re ]] || { echo "::error::soak_override_reason must be 10-200 chars of letters, digits, space and . , : ; ( ) / # _ -"; exit 1; }
             waive=1
           fi
@@ -219,6 +221,12 @@ jobs:
             gh pr edit "$num" --body-file "$RUNNER_TEMP/body.md"
           else
             gh pr create --base color-hermes --head "$BRANCH" --title "chore(sync): import upstream Hermes Agent $TARGET" --body-file "$RUNNER_TEMP/body.md"
+          fi
+          # A later run may rewrite the body without the waiver, so the waiver is also a PR comment
+          # (comments are never rewritten by this workflow) and stays on the record.
+          if [ -n "${SOAK_NOTE:-}" ]; then
+            printf '%s (run %s by %s, head %s)\n' "$SOAK_NOTE" "$GITHUB_RUN_ID" "$GITHUB_ACTOR" "$HEAD_SHA" > "$RUNNER_TEMP/soak.md"
+            gh pr comment "$BRANCH" --body-file "$RUNNER_TEMP/soak.md"
           fi
 
   scan:
