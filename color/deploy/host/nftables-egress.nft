@@ -4,8 +4,8 @@
 # Linux VPS, or inside the Colima VM on the Mac mini (host/macos/start-stack.sh loads it there if nft exists).
 # Persist it by including it from /etc/nftables.conf and ordering nftables.service after docker.service.
 #
-# Bridges are fixed in compose.yaml: br-color-int (internal, 172.30.0.0/24) and br-color-egr (egress, 172.31.0.0/24).
-# The proxy is 172.31.0.2 on the egress bridge. Priority -10 runs before Docker's own forward rules, so a drop here is final.
+# Bridges are per bot (compose.yaml, BOT_SLOT n): brhi-<n> (internal, 172.30.<n>.0/24) and brhe-<n> (egress, 172.31.<n>.0/24).
+# Each bot's proxy is 172.31.<n>.2 and is the only container on its egress bridge. Priority -10 runs before Docker's own forward rules, so a drop here is final.
 table inet color_hermes_egress
 delete table inet color_hermes_egress
 
@@ -14,18 +14,19 @@ table inet color_hermes_egress {
     type filter hook forward priority -10; policy accept;
 
     # Never let a compose container reach private ranges, link-local (cloud metadata) or loopback.
-    iifname "br-color-egr" ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 100.64.0.0/10, 127.0.0.0/8 } drop
+    iifname "brhe-*" ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 100.64.0.0/10, 127.0.0.0/8 } drop
 
     # The egress bridge: only the proxy, only TCP 443 to the internet, plus DNS.
-    iifname "br-color-egr" ip saddr 172.31.0.2 tcp dport 443 accept
-    iifname "br-color-egr" ip saddr 172.31.0.2 udp dport 53 accept
-    iifname "br-color-egr" ip saddr 172.31.0.2 tcp dport 53 accept
-    iifname "br-color-egr" drop
+    iifname "brhe-*" ip saddr 172.31.0.0/16 tcp dport 443 accept
+    iifname "brhe-*" ip saddr 172.31.0.0/16 udp dport 53 accept
+    iifname "brhe-*" ip saddr 172.31.0.0/16 tcp dport 53 accept
+    iifname "brhe-*" drop
 
-    # The internal bridge: containers talk to each other only; nothing is forwarded in or out.
-    iifname "br-color-int" oifname "br-color-int" accept
-    iifname "br-color-int" drop
-    oifname "br-color-int" ct state established,related accept
-    oifname "br-color-int" drop
+    # Internal bridges: containers talk inside their bridge; nothing in or out. A bot cannot route to another bot's bridge: internal
+    # networks have no gateway route, and Docker's isolation chains drop bridge-to-bridge forwarding.
+    iifname "brhi-*" oifname "brhi-*" accept
+    iifname "brhi-*" drop
+    oifname "brhi-*" ct state established,related accept
+    oifname "brhi-*" drop
   }
 }

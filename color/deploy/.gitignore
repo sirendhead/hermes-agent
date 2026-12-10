@@ -1,0 +1,3 @@
+# Per-host bot folders (bot.env + SOUL.md). Only the example is tracked.
+bots/*
+!bots/_example/

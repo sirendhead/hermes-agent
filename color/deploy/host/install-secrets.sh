@@ -1,21 +1,26 @@
 #!/usr/bin/env bash
 # Run ON THE HOST that runs the stack, as the user that runs docker compose (macOS: the `hermes` user; Linux VPS: root via sudo).
-# Reads NAME=value lines on stdin and writes $COLOR_HERMES_SECRETS_DIR/<target>.env, owner-only (0600).
-#   macOS:  COLOR_HERMES_SECRETS_DIR=/Users/hermes/color-hermes/secrets
+# Reads NAME=value lines on stdin and writes $COLOR_HERMES_SECRETS_ROOT/<bot-id>/<target>.env, owner-only (0600; dirs 0700).
+#   macOS:  COLOR_HERMES_SECRETS_ROOT=/Users/hermes/color-hermes/secrets
 #   Linux:  /etc/color-hermes (the default)
-# Usage:  ./install-secrets.sh relay|hermes   < lines
+# Usage:  ./install-secrets.sh <bot-id> relay|hermes   < lines
 # Only allowlisted names are accepted; values are never echoed, logged or placed on a command line.
 set -euo pipefail
 umask 077
-dir="${COLOR_HERMES_SECRETS_DIR:-/etc/color-hermes}"
-target="${1:-}"
+root="${COLOR_HERMES_SECRETS_ROOT:-/etc/color-hermes}"
+bot="${1:-}"; target="${2:-}"
+[[ "$bot" =~ ^[a-z0-9][a-z0-9-]{0,23}$ ]] || { echo "usage: $0 <bot-id> relay|hermes" >&2; exit 2; }
+dir="$root/$bot"
 search='TAVILY_API_KEY|EXA_API_KEY|FIRECRAWL_API_KEY|PARALLEL_API_KEY|PERPLEXITY_API_KEY|BRAVE_SEARCH_API_KEY|KEENABLE_API_KEY'
 case "$target" in
   relay)  allowed='^(ACE_RELAY_TOKEN|HERMES_API_KEY)$' ;;
   hermes) allowed="^(API_SERVER_KEY|HERMES_COLORLLM_KEY|$search)\$" ;;
-  *) echo "usage: $0 relay|hermes" >&2; exit 2 ;;
+  *) echo "usage: $0 <bot-id> relay|hermes" >&2; exit 2 ;;
 esac
-mkdir -p "$dir"; chmod 0700 "$dir"
+# Never follow a symlink: a linked bot dir could point at another bot's secrets.
+[ ! -L "$root" ] && [ ! -L "$dir" ] || { echo "refusing: $root or $dir is a symlink" >&2; exit 1; }
+mkdir -p "$dir"; chmod 0700 "$root" "$dir"
+[ ! -L "$dir/$target.env" ] || { echo "refusing: $dir/$target.env is a symlink" >&2; exit 1; }
 tmp="$(mktemp "$dir/.new.XXXXXX")"
 trap 'rm -f "$tmp"' EXIT
 n=0
