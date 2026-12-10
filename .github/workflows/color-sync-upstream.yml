@@ -7,6 +7,9 @@
 #   1. Pick an upstream STABLE GitHub Release (vX.Y.Z, not a prerelease) whose publish time,
 #      as recorded by GitHub, is at least 72 hours old. The publish time is set by GitHub, not
 #      by the upstream author. Manual dispatch may name a tag (it must have such a release).
+#      A manual dispatch may also waive the soak for THAT tag only, with a written reason
+#      (soak_override_reason). The waiver, the release age and the reason go on the sync PR.
+#      Every other gate (immutability, ancestry, overlay check, scan, human merge) still runs.
 #   2. Build ONE snapshot commit on top of color-hermes: the upstream tree at that tag for every
 #      path EXCEPT the Color overlay (`.github/` and `color/`), which keeps Color's version. No
 #      upstream history and no upstream workflow file is pushed, so the App token needs no
@@ -29,6 +32,10 @@ on:
     inputs:
       tag:
         description: "Upstream stable tag (vX.Y.Z) that has a published GitHub Release. Empty = newest one older than 72h."
+        required: false
+        default: ""
+      soak_override_reason:
+        description: "Waive the 72h soak for the named tag only (tag is then required). 10-200 chars: letters, digits, space . , : ; ( ) / # _ -. Recorded on the PR."
         required: false
         default: ""
 
@@ -76,11 +83,22 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           INPUT_TAG: ${{ inputs.tag }}
+          SOAK_REASON: ${{ inputs.soak_override_reason }}
         run: |
           set -euo pipefail
+          waive=""
+          if [ -n "${SOAK_REASON:-}" ]; then
+            [ -n "${INPUT_TAG:-}" ] || { echo "::error::soak_override_reason needs an explicit tag"; exit 1; }
+            reason_re='^[A-Za-z0-9 .,:;()/#_-]{10,200}$'
+            letters="$(printf '%s' "$SOAK_REASON" | tr -cd 'A-Za-z0-9')"
+            [ "${#letters}" -ge 8 ] || { echo "::error::soak_override_reason needs at least 8 letters or digits"; exit 1; }
+            [[ "$SOAK_REASON" =~ $reason_re ]] || { echo "::error::soak_override_reason must be 10-200 chars of letters, digits, space and . , : ; ( ) / # _ -"; exit 1; }
+            waive=1
+          fi
           stable='^v[0-9]{1,3}\.[0-9]{1,4}\.[0-9]{1,4}$'
           # Stable, published, IMMUTABLE releases (the tag cannot move once published, so GitHub's
-          # own publish time dates the commit we fetch). The soak applies to manual input too.
+          # own publish time dates the commit we fetch). The soak applies to manual input too,
+          # unless that dispatch waives it for the named tag with a reason (see header).
           gh api --paginate "repos/$UPSTREAM_REPO/releases?per_page=100" \
             --jq '.[] | select(.draft == false and .prerelease == false and .immutable == true) | "\(.tag_name) \(.published_at)"' > "$RUNNER_TEMP/releases.txt"
           now="$(date -u +%s)"; target=""
@@ -88,7 +106,11 @@ jobs:
             [[ "$tag" =~ $stable ]] || continue
             [ -z "${INPUT_TAG:-}" ] || [ "$tag" = "$INPUT_TAG" ] || continue
             age=$(( (now - $(date -u -d "$published" +%s)) / 3600 ))
-            [ "$age" -ge "$SOAK_HOURS" ] || continue
+            if [ "$age" -lt "$SOAK_HOURS" ]; then
+              [ -n "$waive" ] || continue
+              echo "::warning::soak waived for $tag at ${age}h of ${SOAK_HOURS}h: $SOAK_REASON"
+              echo "soak_note=Soak waived by manual dispatch: release age ${age}h of ${SOAK_HOURS}h. Reason: $SOAK_REASON" >> "$GITHUB_OUTPUT"
+            fi
             if [ -z "$target" ] || [ "$(printf '%s\n%s\n' "$target" "$tag" | sort -V | tail -1)" = "$tag" ]; then
               target="$tag"
             fi
@@ -172,6 +194,7 @@ jobs:
           BRANCH: ${{ steps.build.outputs.branch }}
           TARGET: ${{ steps.resolve.outputs.target }}
           TARGET_SHA: ${{ steps.resolve.outputs.sha }}
+          SOAK_NOTE: ${{ steps.resolve.outputs.soak_note }}
           BASE: ${{ steps.build.outputs.base_sha }}
           HEAD_SHA: ${{ steps.build.outputs.head_sha }}
         run: |
@@ -184,6 +207,7 @@ jobs:
             echo "Every path except the Color overlay (\`.github/\`, \`color/\`) now equals upstream at that commit."
             echo "Upstream workflow changes are never imported."
             echo
+            if [ -n "${SOAK_NOTE:-}" ]; then echo "> [!WARNING]"; echo "> $SOAK_NOTE"; echo; fi
             echo "**Merge only after** the \`color/security-gate\` status on \`$HEAD_SHA\` is green AND a human has read the high-risk paths below."
             echo
             echo "<details><summary>High-risk paths changed ($(wc -l < "$RUNNER_TEMP/risky.txt"))</summary>"
@@ -197,6 +221,12 @@ jobs:
             gh pr edit "$num" --body-file "$RUNNER_TEMP/body.md"
           else
             gh pr create --base color-hermes --head "$BRANCH" --title "chore(sync): import upstream Hermes Agent $TARGET" --body-file "$RUNNER_TEMP/body.md"
+          fi
+          # A later run may rewrite the body without the waiver, so the waiver is also a PR comment
+          # (comments are never rewritten by this workflow) and stays on the record.
+          if [ -n "${SOAK_NOTE:-}" ]; then
+            printf '%s (run %s by %s, head %s)\n' "$SOAK_NOTE" "$GITHUB_RUN_ID" "$GITHUB_ACTOR" "$HEAD_SHA" > "$RUNNER_TEMP/soak.md"
+            gh pr comment "$BRANCH" --body-file "$RUNNER_TEMP/soak.md"
           fi
 
   scan:
